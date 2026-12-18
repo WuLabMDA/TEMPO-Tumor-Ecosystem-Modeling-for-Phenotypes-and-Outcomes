@@ -2,7 +2,7 @@
 <img width="2172" height="724" alt="TEMPO longitudinal tumor modeling framework" src="https://github.com/user-attachments/assets/3155ebb8-184b-45a7-8104-e64f8237fc93" />
 
 
-## Overview
+## Overview 
 
 TEMPO (Tumor Ecosystem Modeling of Phenotypes and Outcomes) is a mechanistic framework for studying how cellular ecosystems change over time. It combines longitudinal spatial profiling with ordinary differential equation (ODE) models to estimate cell-population dynamics, identify shared patterns across subjects, and test how those dynamics respond to simulated perturbations.
 
