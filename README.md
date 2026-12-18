@@ -1,4 +1,5 @@
-<img width="2400" height="1920" alt="Figure_1" src="https://github.com/user-attachments/assets/77fca8d0-8767-488b-87ee-9d1d1bd94535" />
+
+<img width="2172" height="724" alt="TEMPO longitudinal tumor modeling framework" src="https://github.com/user-attachments/assets/3155ebb8-184b-45a7-8104-e64f8237fc93" />
 
 
 ## Overview
