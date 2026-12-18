@@ -1,64 +1,63 @@
 <img width="2400" height="1920" alt="Figure_1" src="https://github.com/user-attachments/assets/77fca8d0-8767-488b-87ee-9d1d1bd94535" />
 
 
-# 📖 Overview
-TEMPO (Tumor Ecosystem Modeling for Predictive Outcomes) is a multi-scale, deterministic modeling framework designed to predict treatment response in triple-negative breast cancer (TNBC).
+## Overview
 
-TEMPO integrates:
-- Single-cell Imaging Mass Cytometry (IMC) data
-- Mechanistic mathematical modeling (ODE-based) Machine learning for outcome prediction
+TEMPO (Tumor Ecosystem Modeling of Phenotypes and Outcomes) is a mechanistic framework for studying how cellular ecosystems change over time. It combines longitudinal spatial profiling with ordinary differential equation (ODE) models to estimate cell-population dynamics, identify shared patterns across subjects, and test how those dynamics respond to simulated perturbations.
 
-The framework enables patient-specific simulation of tumor–immune–stromal dynamics under therapy and supports prediction of:
-- Pathologic complete response (pCR)
-- Residual disease (RD)
+The workflow can be adapted to different tissues, diseases, and spatial profiling platforms when comparable cell populations can be quantified across time points. The populations, model interactions, and reference trajectories should reflect the biology and measurements of each study.
+
+## Worked example — NeoTRIP trial
+
+We demonstrate TEMPO using longitudinal single-cell imaging mass cytometry (IMC) data from the NeoTRIP trial in triple-negative breast cancer (TNBC). Of 279 enrolled patients, 147 had complete molecular profiles at baseline, during treatment, and after treatment and were included in the modeling cohort. Pathological response was assessed at surgery as pathological complete response (pCR) or residual disease (RD).
+
+| Neoadjuvant treatment arm | Patients | pCR | RD |
+| --- | ---: | ---: | ---: |
+| Chemotherapy alone | 72 | 38 | 34 |
+| Chemotherapy plus immunotherapy | 75 | 37 | 38 |
+| **Total** | **147** | **75** | **72** |
+
 
   
-# 🧠 Conceptual Workflow
+##  Conceptual workflow
 
-TEMPO follows a five-stage pipeline:
-## 🔹 Stage 1 — Single-Cell Phenotyping
-- IMC data processing
-- Cell-type identification (tumor, immune, stromal compartments)
-- Dimensionality reduction and clustering
-  
-## 🔹 Stage 2 — Mathematical Modeling
-- ODE-based system modeling tumor ecosystem dynamics
-- Captures:
-    - Tumor growth
-    - Immune interactions
-    - Stromal contributions
-    - Therapy effects
-      
-## 🔹 Stage 3 — Predictive Modeling
-- Feature extraction from model outputs
-- Machine learning classification:
-    - pCR vs RD
-- 5-fold cross-validation
-- Feature importance analysis
-  
-## 🔹 Stage 4 — Sensitivity Analysis
-- Patient-specific (local) sensitivity
-- Global cohort-level sensitivity
-- Identification of key regulatory parameters
-  
-## 🔹 Stage 5 — In Silico “What-If” Simulations
-- Treatment perturbation simulations
-- Parameter tuning
-- Prediction of outcome shifts (RD → pCR)
-  
-# ✨ Requirements
+### 1. Cell phenotyping and abundance quantification
+
+Identify cell populations from spatial profiling data and quantify their relative abundances at each time point. In NeoTRIP, IMC protein markers defined tumor, immune, and stromal phenotypes. Baseline and post-treatment profiles showed a lower cancer-cell proportion and a higher effector T-cell proportion after treatment in both arms.
+
+### 2. Subject-specific mechanistic modeling
+
+Fit an ODE model to each subject’s longitudinal cell-population profiles. In NeoTRIP, the models tracked six populations: cancer cells, effector T cells, regulatory T cells, macrophages, endothelial cells, and fibroblasts. Model fitting estimated one net growth parameter (λ) per population for each patient.
+
+We assessed agreement between measured and simulated cell-type proportions during and after treatment and used the Fisher information matrix to evaluate practical parameter identifiability and estimation uncertainty.
+
+### 3. Consensus clustering
+
+Group subjects by their fitted net growth parameters. In NeoTRIP, hierarchical consensus clustering using Pearson correlation distance yielded a selected three-cluster solution (`K = 3`). We examined how cluster membership related to treatment arm and pathological response and assessed each parameter’s contribution by repeating the analysis with that parameter omitted.
+
+### 4. Global sensitivity analysis
+
+Use Latin hypercube sampling to explore parameter sets around each subject’s fitted estimates. In NeoTRIP, we evaluated 10,000 parameter sets per patient and used normalized sensitivity coefficients to rank how strongly each parameter influenced simulated cell-population trajectories.
+
+### 5. In silico counterfactual simulations
+
+Use sensitivity-guided parameter selection and constrained optimization to test how small perturbations change simulated trajectories. In NeoTRIP, we tested whether models fitted to patients with RD could produce trajectories closer to pCR reference profiles within and across treatment arms. We evaluated proximity to the pCR reference trajectories, post-treatment cancer-cell reduction, and the magnitude of the required parameter changes.
+
+## Requirements
+
 - MATLAB (R2020a or later recommended)
-- AMIGO_2 MATLAB toolbox
-- R (≥ 4.2.0 recommended)
+- AMIGO2 MATLAB toolbox
+- R (4.2.0 or later recommended)
 
-# 🔁 Reproducibility Notes
-Detailed instructions for reproducing patient-level simulations are provided within the respective cohort-specific folders:
-- /chemo_treated_simulations
-- /chemo_immunotherapy_treated_simulations
+## Reproducing the NeoTRIP simulations
 
-### 👉 Users should refer to the README.txt files within these folders for:
-- Patient-specific simulation workflows
-- Execution of Run_[PatientID].m scripts
-- Goodness-of-fit evaluation
-- Generation and interpretation of simulation outputs
-### These folder-level instructions provide step-by-step guidance tailored to each treatment cohort, ensuring accurate reproduction of all simulation results presented in this study.
+Open the `README.txt` in the folder for the relevant treatment arm.
+
+| Treatment arm | Simulation folder |
+| --- | --- |
+| Chemotherapy alone | [`chemo_treated_simulations/`](./chemo_treated_simulations/) |
+| Chemotherapy plus immunotherapy | [`chemo_immunotherapy_treated_simulations/`](./chemo_immunotherapy_treated_simulations/) |
+
+Each folder’s instructions describe how to run the patient-specific scripts
+(`Run_[PatientID].m`), evaluate goodness of fit, and generate and interpret
+simulation outputs.
