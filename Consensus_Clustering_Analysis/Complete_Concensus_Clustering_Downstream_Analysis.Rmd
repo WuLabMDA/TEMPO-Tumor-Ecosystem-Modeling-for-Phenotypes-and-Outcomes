@@ -1,0 +1,995 @@
+---
+title: "Complete_Concensus_Downstream_Analysis_in_R"
+output: html_notebook
+---
+
+```{r}
+
+rm(list = ls())
+gc()
+
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+local_root <- "C:/AMIGO_LOCAL/AMIGO2_R2019c/IMC_BC_Analysis/Concensus_Clustering_Analysis"
+remote_root <- paste0(
+  "V:/dkmarri/Mathematical_Model/AMIGO2_R2019c/AMIGO2_R2019c/",
+  "IMC_BC_Analysis/Concensus_Clustering_Analysis"
+)
+export_subdir <- file.path("R_Consensus_Clustering_Output",
+                           "Combined_Lambda_Only_Diagnostics")
+input_dir <- file.path(local_root, export_subdir)
+if (!dir.exists(input_dir)) stop("Missing local consensus exports: ", input_dir)
+
+out <- file.path(input_dir, "Pearson_K3_Downstream_Analysis")
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+stopifnot(dir.exists(out))
+
+method <- "HC_Average_Pearson"
+ks <- 3L
+seeds <- 46L
+# Match the upstream consensus run when reproducing its K=3 partition.
+upstream_max_k <- 7L
+
+theme_set(
+  theme_classic(base_size = 12) +
+    theme(
+      legend.position = "top",
+      #axis.title = element_text(face = "bold"),
+      axis.text = element_text(face = "bold"),
+      axis.line = element_line(linewidth = 0.8)
+    )
+)
+```
+
+##### Read exports and save results
+
+```{r}
+
+workbook <- file.path(input_dir, "All_Method_Diagnostics.xlsx")
+sheets <- if (file.exists(workbook)) excel_sheets(workbook) else character()
+
+read_export <- function(name, required = TRUE) {
+  csv <- file.path(input_dir, paste0(name, ".csv"))
+  xlsx <- file.path(input_dir, paste0(name, ".xlsx"))
+
+  if (name %in% sheets) return(read_excel(workbook, sheet = name))
+  if (file.exists(csv)) return(read.csv(csv, colClasses = c(Patient = "character")))
+  if (file.exists(xlsx)) return(read_excel(xlsx))
+
+  if (required) stop("Missing export: ", name)
+  message("Export unavailable: ", name)
+  NULL
+}
+
+selected <- function(name, required = TRUE) {
+  x <- read_export(name, required)
+  if (is.null(x)) return(NULL)
+
+  x %>%
+    filter(Method_ID == method, K %in% ks) %>%
+    { if ("Seed" %in% names(.)) filter(., Seed == seeds) else . } %>%
+    mutate(K = factor(K, levels = ks))
+}
+
+save_table <- function(x, name) {
+  write.csv(x, file.path(out, paste0(name, ".csv")),
+            row.names = FALSE, na = "")
+}
+
+save_plot <- function(plot, name, width = 9, height = 5) {
+  for (ext in c("png", "pdf")) {
+    ggsave(
+      file.path(out, paste0(name, ".", ext)),
+      plot, width = width, height = height, dpi = 500, bg = "white"
+    )
+  }
+}
+```
+
+##### Reconcile patient-level labels to the Figure 3A cohort
+
+```{r}
+assignments <- selected("Assignments") %>%
+  mutate(
+    Patient = trimws(as.character(Patient)),
+    Cluster = match(as.character(Cluster), as.character(seq_len(ks)))
+  ) %>%
+  select(Method_ID, K, Patient, Cluster)
+
+stopifnot(
+  !anyNA(assignments$Patient), all(nzchar(assignments$Patient)),
+  !anyDuplicated(assignments$Patient),
+  !anyNA(assignments$Cluster),
+  setequal(as.character(assignments$Cluster), as.character(seq_len(ks)))
+)
+
+master_file <- file.path(local_root, "Combined_Lambda_Treatment_Response.xlsx")
+
+# Leave NULL when Master_Data contains the verified Figure 3A labels.
+# Otherwise set this to the full Figure 3A patient-level CSV, with columns
+# Patient, Treatment, and Response. Every modeled patient must match by ID.
+figure3a_clinical_csv <- NULL
+
+read_clinical <- function(data) {
+  data %>%
+    transmute(
+      Patient = na_if(trimws(as.character(Patient)), ""),
+      Treatment = na_if(trimws(as.character(Treatment)), ""),
+      Response = na_if(trimws(as.character(Response)), "")
+    )
+}
+
+master_clinical <- read_clinical(read_excel(master_file, sheet = "Master_Data"))
+clinical <- if (is.null(figure3a_clinical_csv)) {
+  master_clinical
+} else {
+  read_clinical(read.csv(figure3a_clinical_csv, colClasses = "character"))
+}
+
+stopifnot(!anyNA(clinical$Patient), !anyDuplicated(clinical$Patient))
+
+patient_cohort <- assignments %>% left_join(clinical, by = "Patient")
+
+expected <- tibble::tribble(
+  ~Treatment,           ~Response, ~Expected,
+  "Chemotherapy",       "pCR",      38L,
+  "Chemotherapy",       "RD",       34L,
+  "Chemoimmunotherapy", "pCR",      37L,
+  "Chemoimmunotherapy", "RD",       38L
+)
+
+cohort_check <- patient_cohort %>%
+  dplyr::count(Treatment, Response, name = "Observed") %>%
+  full_join(expected, by = c("Treatment", "Response")) %>%
+  mutate(Observed = coalesce(Observed, 0L))
+
+print(cohort_check, n = Inf)
+if (anyNA(cohort_check$Expected) || any(cohort_check$Observed != cohort_check$Expected)) {
+  stop(
+    "The modeled patient labels do not match Figure 3A. ",
+    "Verify Master_Data or set figure3a_clinical_csv to the patient-level ",
+    "clinical table used for Figure 3A. See the observed and expected counts above."
+  )
+}
+
+save_table(cohort_check, "Figure3A_Cohort_Check")
+
+if (!is.null(figure3a_clinical_csv)) {
+  stopifnot(!anyNA(master_clinical$Patient), !anyDuplicated(master_clinical$Patient))
+  label_changes <- patient_cohort %>%
+    left_join(
+      rename(master_clinical, Master_Treatment = Treatment, Master_Response = Response),
+      by = "Patient"
+    ) %>%
+    filter(is.na(Master_Treatment) | is.na(Master_Response) |
+             Treatment != Master_Treatment | Response != Master_Response)
+  save_table(label_changes, "Figure3A_Clinical_Label_Changes")
+}
+```
+
+##### Plot lambda profiles and rank cluster separation
+
+```{r}
+
+centroids <- selected("Lambda_Centroids")
+save_table(centroids, "Lambda_Centroids")
+
+save_plot(
+  ggplot(centroids, aes(Lambda, factor(Cluster), fill = Mean_Z)) +
+    geom_tile() +
+    facet_wrap(~ K, labeller = label_both) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B") +
+    labs(x = NULL, y = "Cluster", fill = "Mean Z"),
+  "Lambda_Profile_Heatmap"
+)
+
+z <- read_export("Z_Scored_Lambdas", required = FALSE)
+
+if (!is.null(z)) {
+  lambda_columns <- paste0("lambda_", c("cc", "treg", "teff", "m", "ec", "f"))
+
+  stopifnot(
+    all(lambda_columns %in% names(z)),
+    !anyDuplicated(z$Patient)
+  )
+
+  patient_profiles <- assignments %>%
+    left_join(
+      mutate(z, Patient = trimws(as.character(Patient))),
+      by = "Patient"
+    ) %>%
+    pivot_longer(all_of(lambda_columns), names_to = "Lambda", values_to = "Z")
+
+  if (anyNA(patient_profiles$Z)) stop("Check patient IDs in Z_Scored_Lambdas.")
+
+  ranking <- patient_profiles %>%
+    group_by(Lambda) %>%
+    mutate(Overall_Mean = mean(Z)) %>%
+    group_by(Lambda, Cluster) %>%
+    mutate(Cluster_Mean = mean(Z)) %>%
+    group_by(Lambda) %>%
+    summarise(
+      Between_SS = sum((Cluster_Mean - Overall_Mean)^2),
+      Total_SS = sum((Z - Overall_Mean)^2),
+      .groups = "drop"
+    ) %>%
+    mutate(Eta2 = if_else(Total_SS > 0, Between_SS / Total_SS, NA_real_)) %>%
+    arrange(desc(Eta2)) %>%
+    mutate(
+      Rank = min_rank(desc(Eta2)),
+      Variance_Explained_Pct = 100 * Eta2,
+      Separation_Share_Pct = if (sum(Eta2, na.rm = TRUE) > 0) {
+        100 * Eta2 / sum(Eta2, na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+    )
+
+  separation_ranking <- ranking
+  print(ranking)
+  save_table(ranking, "Lambda_Separation_Ranking")
+
+  save_plot(
+    ggplot(filter(ranking, !is.na(Separation_Share_Pct)),
+           aes(Separation_Share_Pct, reorder(Lambda, Separation_Share_Pct))) +
+      geom_col(fill = "#2166AC") +
+      geom_text(aes(label = sprintf("%.1f%%", Separation_Share_Pct)), hjust = -.15) +
+      scale_x_continuous(expand = expansion(mult = c(0, .22))) +
+      labs(x = "Share of total lambda separation score (%)", y = NULL),
+    "Lambda_Separation_Ranking"
+  )
+
+  save_table(patient_profiles, "Patient_Lambda_Profiles")
+
+  save_plot(
+    ggplot(patient_profiles, aes(factor(Cluster), Z, fill = factor(Cluster))) +
+      geom_boxplot(outlier.size = .6) +
+      facet_grid(K ~ Lambda, labeller = label_both) +
+      labs(x = "Cluster", y = "Standardized lambda") +
+      guides(fill = "none"),
+    "Patient_Lambda_Distributions", width = 12, height = 6
+  )
+}
+```
+
+##### Save response and treatment composition and agreement
+
+```{r}
+
+composition <- patient_cohort %>%
+  pivot_longer(c(Treatment, Response), names_to = "Clinical_Label", values_to = "Label") %>%
+  dplyr::count(Method_ID, K, Cluster, Clinical_Label, Label, name = "N") %>%
+  group_by(Method_ID, K, Cluster, Clinical_Label) %>%
+  mutate(Percent = 100 * N / sum(N)) %>%
+  ungroup()
+save_table(composition, "Clinical_Composition")
+
+palettes <- list(
+  Response = c(RD = "#D73027", pCR = "#1A9850"),
+  Treatment = c(Chemotherapy = "#0000FF", Chemoimmunotherapy = "#FF00B6")
+)
+
+for (category in names(palettes)) {
+  palette <- palettes[[category]]
+
+  values <- composition %>%
+    filter(Clinical_Label == category) %>%
+    mutate(Label = factor(Label, levels = names(palette)))
+
+  stopifnot(nrow(values) > 0, !anyNA(values$Label))
+  save_table(values, paste0(category, "_Composition"))
+
+  save_plot(
+    ggplot(values, aes(factor(Cluster), Percent, fill = Label)) +
+      geom_col(width = .72) +
+      geom_text(
+        aes(label = sprintf("%.1f%%", Percent)),
+        position = position_stack(vjust = .5), colour = "white"
+      ) +
+      scale_fill_manual(values = palette, name = category) +
+      labs(title = paste(category, "composition | K = 3"),
+           x = "Cluster", y = "Patients (%)"),
+    paste0(category, "_Composition")
+  )
+
+  majority <- values %>%
+    arrange(Cluster, desc(Percent), Label) %>%
+    group_by(Cluster) %>%
+    slice_head(n = 1) %>%
+    ungroup()
+
+  save_table(majority, paste0(category, "_Agreement"))
+
+  save_plot(
+    ggplot(majority, aes(factor(Cluster), Percent, colour = Label)) +
+      geom_hline(yintercept = 50, linetype = "dashed") +
+      geom_segment(aes(xend = factor(Cluster), y = 50, yend = Percent)) +
+      geom_point(size = 3) +
+      geom_text(aes(label = sprintf("%.1f%%", Percent)), vjust = -1,
+                show.legend = FALSE) +
+      scale_colour_manual(values = palette, name = category, drop = FALSE) +
+      coord_cartesian(ylim = c(45, 105)) +
+      labs(
+        title = paste(category, "agreement | K = 3"),
+        subtitle = "In-sample majority-label share. Ties use legend order.",
+        x = "Cluster", y = "Majority-label agreement (%)"
+      ),
+    paste0(category, "_Agreement")
+  )
+}
+```
+
+##### Save overall pCR, within-arm pCR, and within-arm RD
+
+```{r}
+
+plot_rates <- function(x, name, endpoint, by_arm = FALSE) {
+  save_table(x, name)
+
+  p <- ggplot(x, aes(factor(Cluster), Proportion)) +
+    geom_pointrange(aes(ymin = Lower, ymax = Upper)) +
+    geom_text(aes(label = paste0(Events, "/", N)), nudge_y = .06, size = 3) +
+    coord_cartesian(ylim = c(0, 1.1)) +
+    labs(x = "Cluster", y = paste(endpoint, "proportion (Wilson 95% CI)"))
+
+  if (by_arm) {
+    p <- p + facet_grid(Treatment ~ K, labeller = label_both)
+  } else {
+    p <- p + facet_wrap(~ K, labeller = label_both)
+  }
+
+  save_plot(p, name, height = if (by_arm) 6 else 4)
+}
+
+pcr_rates <- function(data, ...) {
+  data %>%
+    group_by(Method_ID, K, Cluster, ...) %>%
+    summarise(N = n(), pCR_N = sum(Response == "pCR"), .groups = "drop") %>%
+    mutate(
+      pCR = pCR_N / N,
+      z = qnorm(0.975),
+      center = (pCR + z^2 / (2 * N)) / (1 + z^2 / N),
+      margin = z * sqrt(pCR * (1 - pCR) / N + z^2 / (4 * N^2)) / (1 + z^2 / N),
+      Lower = pmax(0, center - margin),
+      Upper = pmin(1, center + margin),
+      Events = pCR_N,
+      Proportion = pCR
+    ) %>%
+    select(-z, -center, -margin)
+}
+
+overall <- pcr_rates(patient_cohort)
+
+plot_rates(overall, "pCR_Wilson_CI", "pCR")
+
+within_pcr <- pcr_rates(patient_cohort, Treatment)
+
+plot_rates(within_pcr, "Within_Arm_pCR", "pCR", by_arm = TRUE)
+
+# Recheck the descriptive claim after reconciling patient outcomes.
+within_arm_leaders <- within_pcr %>%
+  group_by(Treatment) %>%
+  slice_max(pCR, n = 1, with_ties = TRUE) %>%
+  ungroup() %>%
+  select(Treatment, Cluster, pCR_N, N, pCR, Lower, Upper)
+print(within_arm_leaders)
+save_table(within_arm_leaders, "Within_Arm_pCR_Leading_Clusters")
+
+within_rd <- within_pcr %>%
+  transmute(
+    Method_ID, K, Cluster, Treatment, N,
+    Events = N - pCR_N,
+    Proportion = 1 - pCR,
+    RD_Lower = 1 - Upper,
+    RD_Upper = 1 - Lower
+  ) %>%
+  rename(Lower = RD_Lower, Upper = RD_Upper)
+
+plot_rates(within_rd, "Within_Arm_RD", "RD", by_arm = TRUE)
+```
+
+##### Plot treatment-adjusted pCR odds ratios
+
+```{r}
+
+
+model_data <- patient_cohort %>%
+  mutate(
+    pCR_event = Response == "pCR",
+    Cluster = factor(Cluster, levels = seq_len(ks)),
+    Treatment = factor(Treatment, levels = c("Chemotherapy", "Chemoimmunotherapy"))
+  )
+
+treatment_only <- glm(pCR_event ~ Treatment, data = model_data, family = binomial())
+adjusted <- glm(pCR_event ~ Cluster + Treatment, data = model_data, family = binomial())
+lrt <- anova(treatment_only, adjusted, test = "LRT")
+save_table(
+  data.frame(Method_ID = method, K = ks, Seed = seeds, N = nobs(adjusted),
+             LR_Chi_Square = lrt$Deviance[2], DF = lrt$Df[2],
+             P_Value = lrt[["Pr(>Chi)"]][2]),
+  "Response_Adjusted"
+)
+
+# Wald 95% confidence intervals for the fitted logistic-regression coefficients.
+coefficients <- summary(adjusted)$coefficients
+odds <- data.frame(
+  Method_ID = method, K = factor(ks, levels = ks), Seed = seeds,
+  Term = rownames(coefficients),
+  OR = exp(coefficients[, 1]),
+  Lower = exp(coefficients[, 1] - qnorm(0.975) * coefficients[, 2]),
+  Upper = exp(coefficients[, 1] + qnorm(0.975) * coefficients[, 2])
+)
+save_table(odds, "Adjusted_OR")
+
+cluster_odds <- odds %>%
+  filter(startsWith(Term, "Cluster"),
+         is.finite(OR), Lower > 0, is.finite(Upper))
+
+if (nrow(cluster_odds) > 0) {
+  save_plot(
+    ggplot(cluster_odds, aes(OR, Term)) +
+      geom_vline(xintercept = 1, linetype = 2) +
+      geom_segment(aes(x = Lower, xend = Upper, yend = Term)) +
+      geom_point() +
+      scale_x_log10() +
+      facet_wrap(~ K, labeller = label_both, scales = "free_y") +
+      labs(x = "Treatment-adjusted pCR odds ratio (95% CI)", y = NULL),
+    "Adjusted_pCR_Cluster_OR"
+  )
+}
+```
+
+##### Save cluster stability and the PAC null comparison
+
+```{r}
+
+
+for (name in c("Cluster_Sizes", "Stability", "Cluster_Consensus")) {
+  save_table(selected(name), name)
+}
+
+save_table(patient_cohort, "Patient_K3_Assignments")
+
+item <- selected("Item_Consensus")
+save_table(item, "Item_Consensus_Seed46")
+
+save_plot(
+  ggplot(item, aes(factor(Cluster), Item_Consensus)) +
+    geom_boxplot(outlier.size = .6, colour = "#F8766D") +
+    facet_wrap(~ K, labeller = label_both) +
+    labs(x = "Cluster", y = "Item consensus"),
+  "Item_Consensus_Seed46"
+)
+
+
+
+null <- selected("Null_Reference", required = FALSE)
+
+if (!is.null(null) && nrow(null) > 0) {
+  save_table(null, "Null_Reference")
+
+  save_plot(
+    ggplot(null, aes(K, Observed_PAC)) +
+      geom_linerange(aes(ymin = Null_Lower, ymax = Null_Upper), colour = "grey55") +
+      geom_point(aes(y = Null_Median), shape = 1, size = 3) +
+      geom_point(colour = "#2166AC", size = 3) +
+      labs(
+        x = "K", y = "PAC",
+        subtitle = "Blue = observed PAC. Open circle and bar = null median and 95% range."
+      ),
+    "PAC_Null_Reference"
+  )
+}
+
+message("Results saved to: ", out)
+```
+
+##### Load standardized lambdas
+
+```{r}
+
+# Install once if needed:
+# install.packages("BiocManager")
+# BiocManager::install("ConsensusClusterPlus")
+# install.packages("mclust")
+
+features <- paste0("lambda_", c("cc", "treg", "teff", "m", "ec", "f"))
+
+lambda_export <- read_export("Z_Scored_Lambdas") %>%
+  mutate(Patient = trimws(as.character(Patient)))
+
+stopifnot(
+  !anyNA(lambda_export$Patient),
+  !anyDuplicated(clinical$Patient),
+  !anyDuplicated(lambda_export$Patient),
+  setequal(lambda_export$Patient, assignments$Patient),
+  all(lambda_export$Patient %in% clinical$Patient)
+)
+
+# Preserve the patient order used in the original export.
+x <- as.matrix(lambda_export[features])
+rownames(x) <- lambda_export$Patient
+stopifnot(is.numeric(x), all(is.finite(x)))
+
+ids <- rownames(x)
+reference <- setNames(assignments$Cluster, assignments$Patient)[ids]
+
+# Count actual patients using the exported seed-46 assignments.
+# Complete the grid so absent combinations remain visible as zeros.
+counts <- patient_cohort %>%
+  mutate(Cluster = factor(Cluster, levels = seq_len(ks))) %>%
+  dplyr::count(Cluster, Treatment, Response, name = "N") %>%
+  complete(Cluster, Treatment, Response, fill = list(N = 0L)) %>%
+  mutate(Sparse_Cell = N < 5L)
+
+stopifnot(sum(counts$N) == nrow(assignments), !anyNA(counts$Cluster))
+print(counts, n = Inf)
+save_table(counts, "Cluster_Treatment_Response_Counts")
+
+save_plot(
+  ggplot(counts, aes(Response, Cluster, fill = N)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = N, colour = N >= max(N) / 2),
+              fontface = "bold", show.legend = FALSE) +
+    scale_colour_manual(values = c("FALSE" = "black", "TRUE" = "white")) +
+    scale_fill_gradient(low = "#F4F8FC", high = "#174A7E") +
+    facet_wrap(~ Treatment) +
+    labs(x = "Response", y = "Cluster", fill = "Patients"),
+  "Cluster_Treatment_Response_Counts", width = 9, height = 4
+)
+
+```
+
+##### Refit the full and leave-one-lambda-out consensus models
+
+```{r}
+
+
+fit_k3 <- function(lambda_matrix, seed) {
+  if (any(apply(lambda_matrix, 1, sd) == 0)) {
+    stop("A patient has a constant lambda profile after omission.")
+  }
+
+  temporary_pdf <- tempfile(fileext = ".pdf")
+  grDevices::pdf(temporary_pdf)
+
+  on.exit({
+    grDevices::dev.off()
+    unlink(temporary_pdf)
+  }, add = TRUE)
+
+  fit <- ConsensusClusterPlus::ConsensusClusterPlus(
+    t(lambda_matrix),
+    maxK = 3,
+    reps = 1000,
+    pItem = 0.80,
+    pFeature = 1,
+    clusterAlg = "hc",
+    distance = "pearson",
+    innerLinkage = "average",
+    finalLinkage = "average",
+    seed = seed,
+    plot = NULL,
+    verbose = FALSE
+  )
+
+  labels <- fit[[ks]]$consensusClass
+  stopifnot(setequal(names(labels), ids))
+  unname(labels[ids])
+}
+
+refit_partitions <- bind_rows(lapply(seeds, function(seed) {
+  bind_rows(lapply(c("Full", features), function(omission) {
+    kept <- setdiff(features, omission)
+
+    data.frame(
+      Patient = ids,
+      Seed = seed,
+      Omitted = omission,
+      Cluster = fit_k3(x[, kept, drop = FALSE], seed)
+    )
+  }))
+}))
+
+original_check <- refit_partitions %>%
+  filter(Omitted == "Full") %>%
+  group_by(Seed) %>%
+  summarise(
+    ARI_vs_Export = mclust::adjustedRandIndex(reference[Patient], Cluster),
+    .groups = "drop"
+  )
+
+print(original_check)
+save_table(original_check, "K3_Full_Refit_vs_Export")
+
+if (any(original_check$ARI_vs_Export < 1 - 1e-10)) {
+  warning(
+    "The full refit differs from the exported partition. ",
+    "Ablation comparisons use the exported Figure 5 full-model partition as their baseline."
+  )
+}
+
+# Keep cluster numbering and the full-model baseline consistent across panels.
+partitions <- refit_partitions %>%
+  mutate(Cluster = if_else(Omitted == "Full", unname(reference[Patient]), Cluster))
+
+save_table(partitions, "K3_Ablation_Assignments")
+
+full <- partitions %>%
+  filter(Omitted == "Full") %>%
+  select(Patient, Seed, Full_Cluster = Cluster)
+
+partition_agreement <- partitions %>%
+  left_join(full, by = c("Patient", "Seed")) %>%
+  group_by(Seed, Omitted) %>%
+  summarise(
+    ARI = mclust::adjustedRandIndex(Full_Cluster, Cluster),
+    .groups = "drop"
+  )
+
+save_table(partition_agreement, "K3_Ablation_Partition_ARI")
+```
+
+##### Rank lambdas by treatment and response agreement
+
+```{r}
+ 
+
+label_counts <- partitions %>%
+  left_join(select(patient_cohort, Patient, Treatment, Response), by = "Patient") %>%
+  pivot_longer(
+    c(Treatment, Response),
+    names_to = "Endpoint",
+    values_to = "Label"
+  ) %>%
+  filter(!is.na(Label)) %>%
+  dplyr::count(Seed, Omitted, Endpoint, Cluster, Label, name = "N")
+
+cluster_agreement <- label_counts %>%
+  group_by(Seed, Omitted, Endpoint, Cluster) %>%
+  summarise(
+    Cluster_N = sum(N),
+    Majority_N = max(N),
+    Agreement = 100 * Majority_N / Cluster_N,
+    .groups = "drop"
+  )
+
+save_table(cluster_agreement, "K3_Ablation_Cluster_Agreement")
+
+overall_agreement <- cluster_agreement %>%
+  group_by(Seed, Omitted, Endpoint) %>%
+  summarise(
+    N = sum(Cluster_N),
+    Agreement = 100 * sum(Majority_N) / N,
+    .groups = "drop"
+  )
+
+baseline <- overall_agreement %>%
+  filter(Omitted == "Full") %>%
+  select(Seed, Endpoint, Full_Agreement = Agreement)
+
+deltas <- overall_agreement %>%
+  filter(Omitted != "Full") %>%
+  left_join(baseline, by = c("Seed", "Endpoint")) %>%
+  mutate(Loss_pp = Full_Agreement - Agreement)
+
+save_table(deltas, "K3_Lambda_Agreement_By_Seed")
+
+ranking <- deltas %>%
+  group_by(Endpoint, Omitted) %>%
+  summarise(
+    Mean_Loss_pp = mean(Loss_pp),
+    Min_Loss_pp = min(Loss_pp),
+    Max_Loss_pp = max(Loss_pp),
+    .groups = "drop"
+  ) %>%
+  group_by(Endpoint) %>%
+  mutate(Rank = min_rank(desc(Mean_Loss_pp))) %>%
+  ungroup() %>%
+  arrange(Endpoint, Rank)
+
+print(ranking)
+save_table(ranking, "K3_Lambda_Agreement_Ranking")
+
+for (endpoint in c("Treatment", "Response")) {
+  panel <- ranking %>% filter(Endpoint == endpoint)
+
+  plot <- ggplot(
+    panel, aes(Mean_Loss_pp, reorder(Omitted, Mean_Loss_pp))
+  ) +
+    geom_col(fill = "#2166AC", width = 0.65) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    geom_segment(
+      aes(
+        x = Min_Loss_pp,
+        xend = Max_Loss_pp,
+        yend = reorder(Omitted, Mean_Loss_pp)
+      )
+    ) +
+    labs(
+      title = paste(endpoint, "agreement sensitivity at K = 3"),
+      x = "Agreement lost after omission (percentage points)",
+      y = "Omitted lambda"
+    )
+
+  save_plot(plot, paste0("K3_Lambda_", endpoint, "_Agreement_Ranking"))
+}
+```
+
+##### Compare the full solution with the solution without the top-ranked lambda
+
+```{r}
+
+stopifnot(exists("separation_ranking"))
+top_rank <- separation_ranking %>%
+  filter(is.finite(Eta2), Lambda %in% features) %>%
+  arrange(desc(Eta2), Lambda)
+if (!nrow(top_rank)) stop("No finite lambda separation score.")
+first_lambda <- as.character(top_rank$Lambda[[1L]])
+without_label <- paste("Without", first_lambda)
+save_table(head(top_rank, 1), "K3_Selected_Omission")
+
+top_comparison <- deltas %>%
+  filter(Omitted == first_lambda) %>%
+  left_join(partition_agreement, by = c("Seed", "Omitted")) %>%
+  select(
+    Seed, Endpoint, N, ARI, Full_Agreement,
+    Without_Top_Lambda_Agreement = Agreement, Loss_pp
+  )
+
+print(top_comparison)
+save_table(top_comparison, "K3_Full_vs_No_Top_Lambda_Agreement")
+
+top_crosswalk <- partitions %>%
+  filter(Omitted %in% c("Full", first_lambda)) %>%
+  pivot_wider(
+    id_cols = c(Patient, Seed),
+    names_from = Omitted,
+    values_from = Cluster
+  ) %>%
+  rename(Reduced = all_of(first_lambda)) %>%
+  dplyr::count(Seed, Full, Reduced, name = "N")
+
+save_table(top_crosswalk, "K3_Full_vs_No_Top_Lambda_Crosswalk")
+
+save_plot(
+  ggplot(top_crosswalk, aes(factor(Full), factor(Reduced), fill = N)) +
+    geom_tile() +
+    geom_text(aes(label = N)) +
+    scale_fill_gradient(low = "white", high = "#56B4E9") +
+    labs(
+      x = "Full model cluster",
+      y = paste("Cluster without", first_lambda),
+      fill = "Patients"
+    ),
+  "K3_Full_vs_No_Top_Lambda_Crosswalk"
+)
+
+comparison <- overall_agreement %>%
+  filter(Omitted %in% c("Full", first_lambda)) %>%
+  mutate(
+    Model = factor(
+      Omitted,
+      levels = c("Full", first_lambda),
+      labels = c("Full model", without_label)
+    )
+  )
+
+save_plot(
+  ggplot(
+    comparison,
+    aes(Model, Agreement, group = 1)
+  ) +
+    geom_line(colour = "#F8766D") +
+    geom_point(size = 2.5, colour = "#F8766D") +
+    facet_wrap(~ Endpoint) +
+    labs(
+      x = "Consensus model",
+      y = "Majority-label agreement (%)"
+    ),
+  "K3_Full_vs_No_Top_Lambda_Agreement"
+)
+
+message("Results saved to: ", out)
+```
+
+##### Patient-count heatmap with the top-ranked lambda included
+
+```{r}
+# Use the same patient overlaps and count scale as the omission view.
+save_table(
+  top_crosswalk %>% select(Seed, Without_Top_Lambda = Reduced, With_Top_Lambda = Full, N),
+  "K3_With_Top_Lambda_Patient_Counts"
+)
+save_plot(
+  ggplot(top_crosswalk, aes(factor(Reduced), factor(Full), fill = N)) +
+    geom_tile() +
+    geom_text(aes(label = N), size = 5) +
+    scale_fill_gradient(low = "white", high = "#56B4E9", name = "Patients") +
+    labs(
+      x = paste("Cluster without", first_lambda),
+      y = "Full model cluster"
+    ),
+  "K3_With_Top_Lambda_Patient_Counts"
+)
+```
+
+##### Compare cluster profiles with and without the top-ranked lambda
+
+```{r}
+# Align each reduced partition to the full partition by maximizing overlap.
+# Enumerate one-to-one mappings for the configured K.
+cluster_ids <- as.character(seq_len(ks))
+mappings <- as.matrix(expand.grid(rep(list(cluster_ids), length(cluster_ids))))
+mappings <- mappings[apply(mappings, 1, anyDuplicated) == 0, , drop = FALSE]
+
+aligned <- partitions %>%
+  mutate(Cluster = as.character(Cluster)) %>%
+  left_join(
+    partitions %>% filter(Omitted == "Full") %>%
+      transmute(Patient, Seed, Full_Cluster = as.character(Cluster)),
+    by = c("Patient", "Seed")
+  ) %>%
+  group_by(Seed, Omitted) %>%
+  group_modify(function(data, key) {
+    stopifnot(!anyDuplicated(data$Patient),
+              setequal(data$Cluster, cluster_ids),
+              setequal(data$Full_Cluster, cluster_ids))
+    if (key$Omitted == "Full") {
+      data$Aligned_Cluster <- data$Full_Cluster
+      return(data)
+    }
+    overlap <- table(factor(data$Cluster, levels = cluster_ids),
+                     factor(data$Full_Cluster, levels = cluster_ids))
+    retained <- apply(mappings, 1, function(mapping) {
+      sum(overlap[cbind(seq_along(cluster_ids), match(mapping, cluster_ids))])
+    })
+    best <- mappings[which.max(retained), ]
+    data$Aligned_Cluster <- best[match(data$Cluster, cluster_ids)]
+    data
+  }) %>%
+  ungroup()
+
+save_table(aligned, "K3_Aligned_Ablation_Assignments")
+
+profile_comparison <- aligned %>%
+  filter(Omitted %in% c("Full", first_lambda)) %>%
+  left_join(lambda_export %>% select(Patient, all_of(features)), by = "Patient") %>%
+  pivot_longer(all_of(features), names_to = "Lambda", values_to = "Z") %>%
+  group_by(Omitted, Aligned_Cluster, Lambda) %>%
+  summarise(N = n(), Mean_Z = mean(Z), .groups = "drop") %>%
+  mutate(
+    Model = factor(Omitted, levels = c(first_lambda, "Full"),
+                   labels = c(without_label, "Full model")),
+    Lambda = factor(Lambda, levels = sort(features)),
+    Plot_Z = if_else(Omitted == first_lambda & as.character(Lambda) == first_lambda,
+                     NA_real_, Mean_Z)
+  )
+
+save_table(profile_comparison, "K3_Lambda_Profiles_With_And_Without_Top_Lambda")
+
+z_limit <- max(abs(profile_comparison$Plot_Z), na.rm = TRUE)
+
+save_plot(
+  ggplot(
+    profile_comparison,
+    aes(x = Lambda, y = factor(Aligned_Cluster), fill = Plot_Z)
+  ) +
+    geom_tile(colour = "white", linewidth = 0.35) +
+    facet_wrap(~ Model, nrow = 1) +
+    scale_x_discrete(labels = tolower) +
+    scale_fill_gradient2(
+      low = "#2166AC",
+      mid = "white",
+      high = "#B2182B",
+      midpoint = 0,
+      limits = c(-z_limit, z_limit),
+      na.value = "grey85"
+    ) +
+    labs(
+      title = paste("Cluster profiles with and without", first_lambda),
+      x = expression("Fitted " * lambda * " parameter"),
+      y = "Matched cluster",
+      fill = "Mean Z",
+      caption = "Gray tiles mark the omitted parameter."
+    ) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      strip.text = element_text(face = "bold"),
+      axis.text.x = element_text(size = 11, face = "bold", angle = 45, hjust = 1),
+      axis.title.x = element_text(face = "bold")
+    ),
+  "K3_Lambda_Profiles_With_And_Without_Top_Lambda",
+  width = 13,
+  height = 5
+)
+```
+
+```{r}
+# Majority agreement is descriptive and computed separately for each endpoint.
+agreement_tiles <- aligned %>%
+  filter(Omitted %in% c("Full", first_lambda)) %>%
+  select(Patient, Omitted, Aligned_Cluster) %>%
+  left_join(select(patient_cohort, Patient, Treatment, Response), by = "Patient") %>%
+  pivot_longer(c(Response, Treatment), names_to = "Endpoint", values_to = "Label") %>%
+  filter(!is.na(Label)) %>%
+  dplyr::count(Omitted, Aligned_Cluster, Endpoint, Label, name = "N") %>%
+  group_by(Endpoint) %>%
+  complete(nesting(Omitted, Aligned_Cluster), Label, fill = list(N = 0L)) %>%
+  group_by(Endpoint, Omitted, Aligned_Cluster) %>%
+  mutate(
+    Known_N = sum(N),
+    Percent = 100 * N / Known_N,
+    Majority = N == max(N) & sum(N == max(N)) == 1L,
+    Tile = sprintf("%d/%d (%.1f%%)%s", N, Known_N, Percent,
+                   if_else(Majority, "*", "")),
+    Model = factor(Omitted, levels = c("Full", first_lambda),
+                   labels = c("Full model", without_label))
+  ) %>%
+  ungroup()
+
+save_table(agreement_tiles, "K3_Cluster_Clinical_Label_Agreement")
+save_plot(
+  ggplot(agreement_tiles, aes(Label, factor(Aligned_Cluster), fill = Percent)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = Tile, colour = Percent >= 60),
+              fontface = "bold", show.legend = FALSE) +
+    scale_colour_manual(values = c("FALSE" = "black", "TRUE" = "white")) +
+    scale_fill_gradient(low = "#F4F8FC", high = "#174A7E", limits = c(0, 100)) +
+    facet_grid(Model ~ Endpoint, scales = "free_x", space = "free_x") +
+    labs(x = NULL, y = "Matched cluster", fill = "Within-cluster %",
+         caption = "* Unique majority label. Ties have no marker."),
+  "K3_Cluster_Clinical_Label_Agreement", width = 12, height = 6
+)
+```
+
+##### Show how each lambda omission changes cluster membership
+
+```{r}
+membership_change <- aligned %>%
+  filter(Omitted != "Full") %>%
+  group_by(Omitted, Full_Cluster) %>%
+  summarise(
+    N = n(),
+    Reassigned = sum(Aligned_Cluster != Full_Cluster),
+    Reassigned_Pct = 100 * Reassigned / N,
+    .groups = "drop"
+  )
+
+save_table(membership_change, "K3_Cluster_Reassignment_By_Omitted_Lambda")
+save_plot(
+  ggplot(membership_change, aes(Omitted, factor(Full_Cluster), fill = Reassigned_Pct)) +
+    geom_tile() +
+    geom_text(aes(label = sprintf("%.1f%%\n%d/%d", Reassigned_Pct, Reassigned, N)),
+              size = 3.5) +
+    scale_fill_gradient(low = "white", high = "#56B4E9", limits = c(0, 100)) +
+    labs(x = "Omitted lambda", y = "Original full-model cluster",
+         fill = "Reassigned (%)"),
+  "K3_Cluster_Reassignment_By_Omitted_Lambda", width = 10, height = 5
+)
+```
+
+##### Copy completed local results to the V drive
+
+```{r}
+remote_out <- file.path(remote_root, export_subdir, basename(out))
+tryCatch({
+  if (!dir.exists("V:/")) stop("V: is unavailable.")
+  dir.create(remote_out, recursive = TRUE, showWarnings = FALSE)
+  files <- list.files(out, full.names = TRUE)
+  copied <- file.copy(files, remote_out, overwrite = TRUE)
+  targets <- file.path(remote_out, basename(files))
+  verified <- copied & !is.na(file.size(targets)) &
+    file.size(files) == file.size(targets)
+  if (!all(verified)) {
+    stop("Copy could not be verified for: ", paste(basename(files[!verified]), collapse = ", "))
+  }
+  message("Results copied to: ", remote_out)
+}, error = function(e) {
+  warning("V: backup incomplete. Results are saved on C:. ", conditionMessage(e))
+})
+```

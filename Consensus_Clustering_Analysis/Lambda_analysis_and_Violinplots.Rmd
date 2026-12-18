@@ -1,0 +1,740 @@
+---
+title: "Lambda_analysis_between_pCR_and_RD"
+output: html_notebook
+author: Daniel Marri
+---
+
+```{r}
+
+setwd("V:/dkmarri/Mathematical_Model/AMIGO2_R2019c/AMIGO2_R2019c/IMC_BC_Analysis/Concensus_Clustering_Analysis")
+
+rm(list = ls())
+gc()
+
+```
+
+```{r}
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggrepel)
+library(patchwork)
+library(readr)
+```
+
+```{r}
+
+# ==============================================================================
+# 1. Upload data and settings
+# ==============================================================================
+
+
+INPUT_FILE <- "Combined_Lambda_Treatment_Response.xlsx"
+OUT_DIR <- "Lambda_Response_Figures"
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+lambda_cols <- c("lambda_cc", "lambda_treg", "lambda_teff",
+                 "lambda_m", "lambda_ec", "lambda_f")
+arm_colors <- c("C" = "#F8766D", "C&I" = "#00BFC4")
+arm_levels <- c("C", "C&I")
+response_levels <- c("pCR", "RD")
+
+raw <- read_excel(INPUT_FILE, sheet = "Master_Data")
+stopifnot(all(c("Patient", "Treatment", "Response", lambda_cols) %in% names(raw)))
+
+dat <- raw %>%
+  mutate(
+    Arm = case_when(
+      Treatment == "Chemotherapy" ~ "C",
+      Treatment %in% c("Chemoimmunotherapy", "Chemo-immunotherapy", "C&I") ~ "C&I",
+      TRUE ~ NA_character_
+    ),
+    Response = case_when(
+      Response %in% c("pCR", "PCR") ~ "pCR",
+      Response %in% c("RD", "Residual disease") ~ "RD",
+      TRUE ~ NA_character_
+    ),
+    Arm = factor(Arm, levels = arm_levels),
+    Response = factor(Response, levels = response_levels)
+  ) %>%
+  filter(!is.na(Arm), !is.na(Response))
+
+if (anyDuplicated(dat$Patient)) warning("Repeated patient IDs: confirm one independent record per patient.")
+print(count(dat, Arm, Response))
+
+long <- dat %>%
+  select(Patient, Arm, Response, all_of(lambda_cols)) %>%
+  pivot_longer(all_of(lambda_cols), names_to = "Parameter", values_to = "Lambda") %>%
+  filter(is.finite(Lambda)) %>%
+  mutate(Parameter = factor(Parameter, levels = lambda_cols))
+
+# All six are inferred net-dynamic (lambda) parameters; no Gr_ or In_ parameters.
+```
+
+```{r}
+
+
+# ==============================================================================
+# 2. DIFFERENTIAL LAMBDA ANALYSIS: C vs C&I WITHIN pCR AND RD
+# ==============================================================================
+
+library(dplyr)
+library(readr)
+
+# Positive Hedges' g = higher lambda in C&I
+# Negative Hedges' g = higher lambda in C
+
+comparison <- function(x, group_col, level1, level2) {
+
+  a <- x$Lambda[as.character(x[[group_col]]) == level1]
+  b <- x$Lambda[as.character(x[[group_col]]) == level2]
+
+  a <- a[is.finite(a)]
+  b <- b[is.finite(b)]
+
+  n1 <- length(a)
+  n2 <- length(b)
+
+  difference <- if (n1 > 0 && n2 > 0) mean(a) - mean(b) else NA_real_
+
+  sd_pooled <- if (n1 >= 2 && n2 >= 2) {
+    sqrt(((n1 - 1) * var(a) + (n2 - 1) * var(b)) / (n1 + n2 - 2))
+  } else NA_real_
+
+  g <- if (is.finite(sd_pooled) && sd_pooled > 0 && n1 + n2 > 3) {
+    difference / sd_pooled * (1 - 3 / (4 * (n1 + n2) - 9))
+  } else NA_real_
+
+  p <- if (n1 >= 2 && n2 >= 2) {
+    tryCatch(
+      wilcox.test(a, b, exact = FALSE)$p.value,
+      error = function(e) NA_real_
+    )
+  } else NA_real_
+
+  tibble(
+    n1 = n1,
+    n2 = n2,
+    mean1 = if (n1 > 0) mean(a) else NA_real_,
+    mean2 = if (n2 > 0) mean(b) else NA_real_,
+    mean_difference = difference,
+    Hedges_g = g,
+    p_value = p
+  )
+}
+
+# Compare C&I against C within each response group
+within_response <- long %>%
+  group_by(Response, Parameter) %>%
+  group_modify(~ comparison(.x, "Arm", "C&I", "C")) %>%
+  ungroup() %>%
+  group_by(Response) %>%
+  mutate(
+    FDR = p.adjust(p_value, method = "BH"),
+    Significant = !is.na(FDR) & FDR < 0.05,
+    Category = if_else(
+      Significant,
+      "Significant lambda",
+      "Not significant"
+    ),
+    neglogFDR = -log10(pmax(FDR, .Machine$double.xmin))
+  ) %>%
+  ungroup()
+
+# Export results
+write_csv(
+  within_response,
+  file.path(
+    OUT_DIR,
+    "Within_Response_CI_vs_C_Lambda_Statistics.csv"
+  )
+)
+
+print(within_response)
+
+```
+
+```{r}
+
+
+# ==============================================================================
+# 3. VOLCANO PLOTS: C&I vs C WITHIN pCR AND RD
+# ==============================================================================
+
+library(ggplot2)
+library(ggrepel)
+
+# Arrange panels
+within_response$Response <- factor(
+  within_response$Response,
+  levels = c("pCR", "RD")
+)
+
+# Generate volcano plots
+p_volcano_response <- ggplot(
+  within_response,
+  aes(x = Hedges_g, y = neglogFDR)
+) +
+
+  # FDR significance threshold
+  geom_hline(
+    yintercept = -log10(0.05),
+    linetype = "dashed",
+    color = "grey40"
+  ) +
+
+  # Standardized effect-size thresholds
+  geom_vline(
+    xintercept = c(-0.5, 0.5),
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+
+  # Lambda parameter points
+  geom_point(
+    aes(color = Category),
+    size = 4,
+    alpha = 0.9
+  ) +
+
+  # Parameter labels
+  geom_text_repel(
+    aes(label = as.character(Parameter)),
+    size = 4,
+    box.padding = 0.5,
+    point.padding = 0.3,
+    max.overlaps = Inf,
+    show.legend = FALSE
+  ) +
+
+  # Separate response panels
+  facet_wrap(
+    ~ Response,
+    nrow = 1,
+    scales = "fixed"
+  ) +
+
+  # Significance colors
+  scale_color_manual(
+    values = c(
+      "Significant lambda" = "#8C4ACB",
+      "Not significant" = "#B5B5B5"
+    )
+  ) +
+
+  labs(
+    title = "Inferred lambda dynamics: C&I versus C",
+    subtitle = paste(
+      "Treatment-associated differences within",
+      "pCR and RD response groups"
+    ),
+    x = "Hedges' g (C&I minus C)",
+    y = expression(-log[10]("BH FDR")),
+    color = NULL
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 16
+    ),
+    axis.title = element_text(
+      face = "bold",
+      size = 13
+    ),
+    legend.position = "bottom",
+    plot.title = element_text(
+      face = "bold",
+      size = 16
+    ),
+    plot.subtitle = element_text(size = 11)
+  )
+
+# Display
+print(p_volcano_response)
+
+# Save high-resolution PNG
+ggsave(
+  file.path(
+    OUT_DIR,
+    "Lambda_Volcano_CI_vs_C_Within_Response.png"
+  ),
+  p_volcano_response,
+  width = 11,
+  height = 5.5,
+  dpi = 600,
+  bg = "white"
+)
+
+# Save vector PDF
+ggsave(
+  file.path(
+    OUT_DIR,
+    "Lambda_Volcano_CI_vs_C_Within_Response.pdf"
+  ),
+  p_volcano_response,
+  width = 11,
+  height = 5.5
+)
+
+```
+
+```{r}
+
+
+# ==============================================================================
+# 3B. SAVE INDIVIDUAL VOLCANO PLOTS: pCR AND RD
+# ==============================================================================
+
+# Generate and save each response group separately
+for (response in c("pCR", "RD")) {
+
+  # Filter data for the selected response
+  plot_data <- within_response %>%
+    filter(Response == response)
+
+  # Generate individual volcano plot
+  p_individual <- ggplot(
+    plot_data,
+    aes(x = Hedges_g, y = neglogFDR)
+  ) +
+
+    # FDR threshold
+    geom_hline(
+      yintercept = -log10(0.05),
+      linetype = "dashed",
+      color = "grey40"
+    ) +
+
+    # Effect-size thresholds
+    geom_vline(
+      xintercept = c(-0.5, 0.5),
+      linetype = "dashed",
+      color = "grey50"
+    ) +
+
+    # Lambda parameters
+    geom_point(
+      aes(color = Category),
+      size = 4,
+      alpha = 0.9
+    ) +
+
+    # Parameter labels
+    ggrepel::geom_text_repel(
+      aes(label = as.character(Parameter)),
+      size = 4.5,
+      box.padding = 0.5,
+      point.padding = 0.3,
+      max.overlaps = Inf,
+      show.legend = FALSE
+    ) +
+
+    scale_color_manual(
+      values = c(
+        "Significant lambda" = "#8C4ACB",
+        "Not significant" = "#B5B5B5"
+      ),
+      drop = FALSE
+    ) +
+
+    labs(
+      title = paste0(
+        "Inferred lambda dynamics: C&I vs C (", response, ")"
+      ),
+      subtitle = "Positive = higher in C&I; Negative = higher in C",
+      x = "Hedges' g (C&I minus C)",
+      y = expression(-log[10]("BH FDR")),
+      color = NULL
+    ) +
+
+    theme_classic(base_size = 15) +
+
+    theme(
+      legend.position = "bottom",
+      axis.title = element_text(
+        size = 14,
+        face = "bold"
+      ),
+      plot.title = element_text(
+        size = 16,
+        face = "bold"
+      ),
+      plot.subtitle = element_text(size = 11)
+    )
+
+  # Display plot
+  print(p_individual)
+
+  # Save high-resolution PNG
+  ggsave(
+    file.path(OUT_DIR, paste0("Lambda_Volcano_", response, "_CI_vs_C.png")),
+    p_individual,
+    width = 7,
+    height = 6,
+    dpi = 600,
+    bg = "white"
+  )
+
+  # Save vector PDF
+  ggsave(
+    file.path(OUT_DIR, paste0("Lambda_Volcano_", response, "_CI_vs_C.pdf")),
+    p_individual,
+    width = 7,
+    height = 6
+  )
+}
+
+cat("\nIndividual pCR and RD volcano plots saved successfully.\n")
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+
+# ==============================================================================
+# 4. Violin plots like reference: C vs C&I, with separate pCR and RD panels
+# ==============================================================================
+
+
+
+# Because C vs C&I is compared within each response panel, these annotations
+# represent BETWEEN-TREATMENT tests (not pCR vs RD tests).
+within_response <- long %>%
+  group_by(Response, Parameter) %>%
+  group_modify(~ comparison(.x, "Arm", "C", "C&I")) %>%
+  ungroup() %>%
+  group_by(Response) %>%
+  mutate(FDR = p.adjust(p_value, method = "BH"),
+         Stars = case_when(p_value < 0.001 ~ "***",
+                           p_value < 0.01 ~ "**",
+                           p_value < 0.05 ~ "*",
+                           TRUE ~ "ns")) %>%
+  ungroup()
+
+write_csv(within_response, file.path(OUT_DIR, "Within_Response_C_vs_CI_Lambda_Statistics.csv"))
+
+# One annotation above the violins in each panel; stars refer to raw P.
+labels <- long %>%
+  group_by(Response, Parameter) %>%
+  summarise(ymax = max(Lambda), ymin = min(Lambda), .groups = "drop") %>%
+  left_join(within_response %>% select(Response, Parameter, p_value, FDR, Stars),
+            by = c("Response", "Parameter")) %>%
+  mutate(y = ymax + pmax(0.12 * (ymax - ymin), 0.25),
+         lab = if_else(Stars == "ns", "ns", Stars))
+```
+
+```{r}
+
+plot_lambda <- function(par) {
+  d <- filter(long, Parameter == par)
+  a <- filter(labels, Parameter == par)
+
+  ggplot(d, aes(x = Arm, y = Lambda, fill = Arm)) +
+    geom_violin(trim = FALSE, scale = "width", linewidth = 0.7,
+                color = "#333333", alpha = 0.95, na.rm = TRUE) +
+    geom_boxplot(width = 0.18, fill = "white", color = "#333333",
+                 linewidth = 0.7, outlier.shape = NA, na.rm = TRUE) +
+    geom_text(data = a, aes(x = 1.5, y = y, label = lab),
+              inherit.aes = FALSE, size = 6, fontface = "bold") +
+    facet_wrap(~ Response, nrow = 1, scales = "free_y") +
+    scale_fill_manual(values = arm_colors, drop = FALSE) +
+    scale_x_discrete(drop = FALSE) +
+    scale_y_continuous(expand = expansion(mult = c(0.07, 0.22))) +
+    labs(title = as.character(par), x = NULL, y = as.character(par)) +
+    theme_classic(base_size = 16) +
+    theme(legend.position = "none", strip.background = element_blank(),
+          strip.text = element_text(size = 19, face = "plain"),
+          axis.text.x = element_text(size = 18, face = "bold"),
+          axis.title.y = element_text(size = 17, face = "bold"),
+          plot.title = element_text(face = "bold", size = 17))
+}
+
+# Save six stand-alone figures with panels: pCR | RD and x-axis C | C&I.
+for (par in lambda_cols) {
+  p <- plot_lambda(par)
+  print(p)
+  ggsave(file.path(OUT_DIR, paste0("Violin_", par, ".png")),
+         p, width = 8.5, height = 4.3, dpi = 600, bg = "white")
+  ggsave(file.path(OUT_DIR, paste0("Violin_", par, ".pdf")),
+         p, width = 8.5, height = 4.3)
+}
+
+# Optional: all six parameters in one composite figure.
+p_all <- wrap_plots(lapply(lambda_cols, plot_lambda), ncol = 2) +
+  plot_annotation(title = "Inferred lambda parameters by treatment and response",
+                  subtitle = "C = chemotherapy; C&I = chemo-immunotherapy; stars = unadjusted between-treatment Wilcoxon P")
+print(p_all)
+ggsave(file.path(OUT_DIR, "All_Lambda_Violins.png"), p_all,
+       width = 17, height = 14, dpi = 600, bg = "white")
+ggsave(file.path(OUT_DIR, "All_Lambda_Violins.pdf"), p_all,
+       width = 17, height = 14)
+
+```
+
+```{r}
+
+
+# ==============================================================================
+# 5. VIOLIN PLOTS — pCR vs RD STRATIFIED BY C AND C&I
+# ==============================================================================
+
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(patchwork)
+
+# Response group colors
+response_colors <- c(
+  "pCR" = "#F8766D",
+  "RD"  = "#00BFC4"
+)
+
+# 1. Compare pCR vs RD within each treatment arm
+within_arm <- long %>%
+  group_by(Arm, Parameter) %>%
+  group_modify(~ comparison(.x, "Response", "pCR", "RD")) %>%
+  ungroup() %>%
+  group_by(Arm) %>%
+  mutate(
+    FDR = p.adjust(p_value, method = "BH"),
+    Stars = case_when(
+      p_value < 0.001 ~ "***",
+      p_value < 0.01  ~ "**",
+      p_value < 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  ungroup()
+
+# Save statistical results
+write_csv(
+  within_arm,
+  file.path(OUT_DIR, "Within_Arm_pCR_vs_RD_Lambda_Statistics.csv")
+)
+
+# 2. Generate statistical annotation positions
+labels_response <- long %>%
+  group_by(Arm, Parameter) %>%
+  summarise(
+    ymax = max(Lambda, na.rm = TRUE),
+    ymin = min(Lambda, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    within_arm %>%
+      select(Arm, Parameter, p_value, FDR, Stars),
+    by = c("Arm", "Parameter")
+  ) %>%
+  mutate(
+    y = ymax + pmax(0.12 * (ymax - ymin), 0.25),
+    lab = Stars
+  )
+
+# 3. Function to generate individual violin plots
+plot_lambda_response <- function(par) {
+
+  d <- filter(long, Parameter == par)
+  a <- filter(labels_response, Parameter == par)
+
+  ggplot(d, aes(x = Response, y = Lambda, fill = Response)) +
+
+    # Violin plots
+    geom_violin(
+      trim = FALSE,
+      scale = "width",
+      linewidth = 0.7,
+      color = "#333333",
+      alpha = 0.95,
+      na.rm = TRUE
+    ) +
+
+    # Embedded white boxplots
+    geom_boxplot(
+      width = 0.18,
+      fill = "white",
+      color = "#333333",
+      linewidth = 0.7,
+      outlier.shape = NA,
+      na.rm = TRUE
+    ) +
+
+    # Significance annotations
+    geom_text(
+      data = a,
+      aes(x = 1.5, y = y, label = lab),
+      inherit.aes = FALSE,
+      size = 6,
+      fontface = "bold"
+    ) +
+
+    # Separate treatment panels
+    facet_wrap(
+      ~ Arm,
+      nrow = 1,
+      scales = "free_y",
+      labeller = as_labeller(
+        c("C" = "Chemotherapy",
+          "C&I" = "Chemo-immunotherapy")
+      )
+    ) +
+
+    scale_fill_manual(values = response_colors, drop = FALSE) +
+    scale_x_discrete(limits = c("pCR", "RD")) +
+    scale_y_continuous(
+      expand = expansion(mult = c(0.07, 0.22))
+    ) +
+
+    labs(
+      title = par,
+      x = NULL,
+      y = par
+    ) +
+
+    theme_classic(base_size = 16) +
+
+    theme(
+      legend.position = "none",
+      strip.background = element_blank(),
+      strip.text = element_text(size = 19),
+      axis.text.x = element_text(size = 18, face = "bold"),
+      axis.title.y = element_text(size = 17, face = "bold"),
+      plot.title = element_text(size = 17, face = "bold")
+    )
+}
+
+# 4. Generate and save all six lambda plots
+for (par in lambda_cols) {
+
+  p <- plot_lambda_response(par)
+  print(p)
+
+  ggsave(
+    file.path(OUT_DIR, paste0("Violin_Response_", par, ".png")),
+    p,
+    width = 8.5,
+    height = 4.3,
+    dpi = 600,
+    bg = "white"
+  )
+
+  ggsave(
+    file.path(OUT_DIR, paste0("Violin_Response_", par, ".pdf")),
+    p,
+    width = 8.5,
+    height = 4.3
+  )
+}
+
+# 5. Generate combined figure
+p_all_response <- wrap_plots(
+  lapply(lambda_cols, plot_lambda_response),
+  ncol = 2
+) +
+  plot_annotation(
+    title = "Inferred lambda parameters by treatment response",
+    subtitle = paste(
+      "pCR vs RD within chemotherapy and chemo-immunotherapy;",
+      "stars = unadjusted Wilcoxon P"
+    )
+  )
+
+print(p_all_response)
+
+ggsave(
+  file.path(OUT_DIR, "All_Lambda_Response_Violins.png"),
+  p_all_response,
+  width = 17,
+  height = 14,
+  dpi = 600,
+  bg = "white"
+)
+
+ggsave(
+  file.path(OUT_DIR, "All_Lambda_Response_Violins.pdf"),
+  p_all_response,
+  width = 17,
+  height = 14
+)
+
+```
+
+```{r}
+
+
+```
+
+```{r}
+
+
+```
+
+```{r}
+
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```

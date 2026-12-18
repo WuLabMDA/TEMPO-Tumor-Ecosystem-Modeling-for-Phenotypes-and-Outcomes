@@ -1,0 +1,1294 @@
+---
+title: "ALL MODELS CLINICAL LABEL AGREEMENT FIGURES"
+output: html_notebook
+---
+
+```{r}
+# ==============================================================================
+# PUBLICATION-STYLE CLINICAL LABEL AGREEMENT FIGURES
+# ALL CLUSTERING MODELS + ASSOCIATED DISTANCE METRICS
+#
+# Input:
+#   ALL_MODELS_K2_to_K5_Per_Cluster_Clinical_Label_Agreement.xlsx
+#
+# For EACH clustering model / distance combination:
+#   1. Treatment composition - 100% stacked bar plot
+#   2. Treatment-label agreement - Cleveland / lollipop plot
+#   3. Response composition - 100% stacked bar plot
+#   4. Response-label agreement - Cleveland / lollipop plot
+#
+# Outputs are saved inside a separate directory for each model / distance.
+# ==============================================================================
+
+
+# ==============================================================================
+# 1. PACKAGES
+# ==============================================================================
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(grid)
+
+
+# ==============================================================================
+# 2. INPUT / OUTPUT
+# ==============================================================================
+
+base_dir <- paste0(
+    "V:/dkmarri/Mathematical_Model/AMIGO2_R2019c/AMIGO2_R2019c/",
+    "IMC_BC_Analysis/Concensus_Clustering_Analysis/",
+    "R_Consensus_Clustering_Output/Alternative_Clustering_Model_Test"
+)
+
+
+agreement_file <- file.path(
+    base_dir,
+    "ALL_MODELS_K2_to_K5_Per_Cluster_Clinical_Label_Agreement.xlsx"
+)
+
+
+if (!file.exists(agreement_file)) {
+
+    stop(
+        "Input file not found:\n",
+        agreement_file
+    )
+}
+
+
+figure_root <- file.path(
+    base_dir,
+    "Clinical_Label_Agreement_By_Model"
+)
+
+
+dir.create(
+    figure_root,
+    showWarnings = FALSE,
+    recursive = TRUE
+)
+
+
+# ==============================================================================
+# 3. LOAD ALL-MODELS AGREEMENT DATA
+# ==============================================================================
+
+agreement_all <- read_excel(
+    agreement_file
+)
+
+
+cat(
+    "\n========================================\n",
+    "ALL-MODELS AGREEMENT FILE LOADED\n",
+    "========================================\n",
+    "Rows: ",
+    nrow(agreement_all),
+    "\nColumns: ",
+    ncol(agreement_all),
+    "\n",
+    sep = ""
+)
+
+
+# ==============================================================================
+# 4. REQUIRED COLUMNS / QC
+# ==============================================================================
+
+required_columns <- c(
+    "Method_ID",
+    "Model",
+    "Distance",
+    "K",
+    "Cluster",
+    "Cluster_Size",
+    "Chemotherapy_N",
+    "Chemoimmunotherapy_N",
+    "Chemotherapy_Percent",
+    "Chemoimmunotherapy_Percent",
+    "Predicted_Treatment",
+    "Treatment_Correct_N",
+    "Treatment_Correct_Percent",
+    "RD_N",
+    "pCR_N",
+    "RD_Percent",
+    "pCR_Percent",
+    "Predicted_Response",
+    "Response_Correct_N",
+    "Response_Correct_Percent"
+)
+
+
+missing_columns <- setdiff(
+    required_columns,
+    colnames(agreement_all)
+)
+
+
+if (length(missing_columns) > 0) {
+
+    stop(
+        "Missing required columns:\n",
+        paste(
+            missing_columns,
+            collapse = ", "
+        )
+    )
+}
+
+
+# ==============================================================================
+# 5. HELPER FOR SAFE DIRECTORY / FILE NAMES
+# ==============================================================================
+
+safe_file_label <- function(x) {
+
+    x <- gsub(
+        "[^A-Za-z0-9]+",
+        "_",
+        x
+    )
+
+    x <- gsub(
+        "^_+|_+$",
+        "",
+        x
+    )
+
+    x
+}
+
+
+# ==============================================================================
+# 6. MODEL / DISTANCE COMBINATIONS
+# ==============================================================================
+
+model_distance_table <- agreement_all %>%
+
+    distinct(
+        Method_ID,
+        Model,
+        Distance
+    ) %>%
+
+    arrange(
+        Method_ID
+    )
+
+
+cat(
+    "\n========================================\n",
+    "MODEL / DISTANCE COMBINATIONS\n",
+    "========================================\n",
+    sep = ""
+)
+
+
+print(
+    model_distance_table
+)
+
+
+# ==============================================================================
+# 7. FIXED COLOR PALETTES
+# ==============================================================================
+
+treatment_colors <- c(
+
+    "Chemotherapy" =
+        "#D73027",
+
+    "Chemoimmunotherapy" =
+        "#1A9850"
+)
+
+
+response_colors <- c(
+
+    "RD" =
+        "#D73027",
+
+    "pCR" =
+        "#1A9850"
+)
+
+
+# ==============================================================================
+# 8. LOOP THROUGH EACH MODEL / DISTANCE COMBINATION
+# ==============================================================================
+
+for (m in seq_len(nrow(model_distance_table))) {
+
+    method_id <- as.character(
+        model_distance_table$Method_ID[m]
+    )
+
+    model_label <- as.character(
+        model_distance_table$Model[m]
+    )
+
+    distance_label <- as.character(
+        model_distance_table$Distance[m]
+    )
+
+
+    cat(
+        "\n\n============================================================\n",
+        "PROCESSING MODEL / DISTANCE\n",
+        "Method ID: ",
+        method_id,
+        "\nModel: ",
+        model_label,
+        "\nDistance: ",
+        distance_label,
+        "\n============================================================\n",
+        sep = ""
+    )
+
+
+    # ==========================================================================
+    # 8A. CREATE MODEL-SPECIFIC OUTPUT DIRECTORY
+    # ==========================================================================
+
+    model_dir <- file.path(
+        figure_root,
+        paste0(
+            safe_file_label(method_id),
+            "__",
+            safe_file_label(distance_label)
+        )
+    )
+
+
+    dir.create(
+        model_dir,
+        showWarnings = FALSE,
+        recursive = TRUE
+    )
+
+
+    # ==========================================================================
+    # 8B. FILTER DATA FOR THIS MODEL / DISTANCE
+    # ==========================================================================
+
+    model_df <- agreement_all %>%
+
+        filter(
+            Method_ID == method_id,
+            Model == model_label,
+            Distance == distance_label
+        ) %>%
+
+        mutate(
+
+            K =
+                factor(
+                    K,
+                    levels = c(
+                        2,
+                        3,
+                        4,
+                        5
+                    ),
+                    labels = c(
+                        "K = 2",
+                        "K = 3",
+                        "K = 4",
+                        "K = 5"
+                    )
+                ),
+
+            Cluster =
+                factor(
+                    Cluster
+                ),
+
+            Predicted_Treatment =
+                factor(
+                    Predicted_Treatment,
+                    levels = c(
+                        "Chemotherapy",
+                        "Chemoimmunotherapy"
+                    )
+                ),
+
+            Predicted_Response =
+                factor(
+                    Predicted_Response,
+                    levels = c(
+                        "RD",
+                        "pCR"
+                    )
+                )
+        )
+
+
+    if (nrow(model_df) == 0) {
+
+        warning(
+            "No rows found for ",
+            method_id,
+            " / ",
+            distance_label
+        )
+
+        next
+    }
+
+
+    # ==========================================================================
+    # 9. TREATMENT COMPOSITION DATA
+    # ==========================================================================
+
+    treatment_composition_df <- model_df %>%
+
+        select(
+            K,
+            Cluster,
+            Chemotherapy_Percent,
+            Chemoimmunotherapy_Percent
+        ) %>%
+
+        pivot_longer(
+
+            cols = c(
+                Chemotherapy_Percent,
+                Chemoimmunotherapy_Percent
+            ),
+
+            names_to =
+                "Treatment",
+
+            values_to =
+                "Percent"
+        ) %>%
+
+        mutate(
+
+            Treatment =
+                recode(
+                    Treatment,
+
+                    Chemotherapy_Percent =
+                        "Chemotherapy",
+
+                    Chemoimmunotherapy_Percent =
+                        "Chemoimmunotherapy"
+                ),
+
+            Treatment =
+                factor(
+                    Treatment,
+                    levels = c(
+                        "Chemotherapy",
+                        "Chemoimmunotherapy"
+                    )
+                )
+        )
+
+
+    # ==========================================================================
+    # 10. TREATMENT 100% STACKED BAR PLOT
+    # ==========================================================================
+
+    p_treatment_composition <- ggplot(
+
+        treatment_composition_df,
+
+        aes(
+            x = Cluster,
+            y = Percent,
+            fill = Treatment
+        )
+    ) +
+
+        geom_col(
+            width = 0.72
+        ) +
+
+        geom_hline(
+            yintercept = 50,
+            linetype = "dashed",
+            linewidth = 0.8,
+            colour = "black"
+        ) +
+
+        geom_text(
+
+            aes(
+                label = ifelse(
+                    Percent >= 10,
+                    paste0(
+                        round(
+                            Percent,
+                            1
+                        ),
+                        "%"
+                    ),
+                    ""
+                )
+            ),
+
+            position =
+                position_stack(
+                    vjust = 0.5
+                ),
+
+            size = 3.8,
+
+            fontface = "bold",
+
+            colour = "white"
+        ) +
+
+        facet_wrap(
+            ~ K,
+            nrow = 1,
+            scales = "free_x"
+        ) +
+
+        scale_fill_manual(
+            values = treatment_colors
+        ) +
+
+        scale_y_continuous(
+            limits = c(
+                0,
+                100
+            ),
+            breaks = seq(
+                0,
+                100,
+                20
+            ),
+            expand = expansion(
+                mult = c(
+                    0,
+                    0.02
+                )
+            )
+        ) +
+
+        theme_classic(
+            base_size = 15
+        ) +
+
+        theme(
+
+            strip.background =
+                element_blank(),
+
+            strip.text =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.x =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.y =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.text =
+                element_text(
+                    size = 12
+                ),
+
+            legend.title =
+                element_blank(),
+
+            legend.text =
+                element_text(
+                    face = "bold",
+                    size = 12
+                ),
+
+            legend.position =
+                "top",
+
+            panel.spacing =
+                unit(
+                    1.2,
+                    "lines"
+                )
+        ) +
+
+        labs(
+
+            title =
+                "Treatment-label agreement of lambda-derived mechanistic clusters",
+
+            subtitle =
+                paste0(
+                    "Model: ",
+                    model_label,
+                    " | Distance: ",
+                    distance_label,
+                    "\nTreatment composition within each consensus cluster"
+                ),
+
+            x =
+                "Consensus cluster",
+
+            y =
+                "Patients (%)",
+
+            fill =
+                NULL
+        )
+
+
+    # ==========================================================================
+    # 11. SAVE TREATMENT STACKED BAR PLOT
+    # ==========================================================================
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Treatment_Label_Agreement_Stacked_Bar_Publication.png"
+        ),
+        plot = p_treatment_composition,
+        device = "png",
+        width = 13,
+        height = 5.8,
+        dpi = 600,
+        bg = "white"
+    )
+
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Treatment_Label_Agreement_Stacked_Bar_Publication.pdf"
+        ),
+        plot = p_treatment_composition,
+        device = "pdf",
+        width = 13,
+        height = 5.8,
+        bg = "white"
+    )
+
+
+    # ==========================================================================
+    # 12. PUBLICATION-STYLE TREATMENT CLEVELAND / LOLLIPOP AGREEMENT PLOT
+    # ==========================================================================
+
+    p_treatment_agreement <- ggplot(
+
+        model_df,
+
+        aes(
+            x = Cluster,
+            y = Treatment_Correct_Percent,
+            colour = Predicted_Treatment
+        )
+    ) +
+
+        geom_segment(
+
+            aes(
+                x = Cluster,
+                xend = Cluster,
+                y = 50,
+                yend = Treatment_Correct_Percent
+            ),
+
+            linewidth = 1.15,
+
+            alpha = 0.85
+        ) +
+
+        geom_point(
+            size = 5.5
+        ) +
+
+        geom_text(
+
+            aes(
+                label = sprintf(
+                    "%.1f%%",
+                    Treatment_Correct_Percent
+                )
+            ),
+
+            vjust = -1.0,
+
+            size = 4.2,
+
+            fontface = "bold",
+
+            show.legend = FALSE
+        ) +
+
+        geom_hline(
+            yintercept = 50,
+            linetype = "dashed",
+            linewidth = 0.8,
+            colour = "black"
+        ) +
+
+        facet_wrap(
+            ~ K,
+            nrow = 1,
+            scales = "free_x"
+        ) +
+
+        scale_colour_manual(
+            values = treatment_colors
+        ) +
+
+        scale_y_continuous(
+            limits = c(
+                45,
+                100
+            ),
+            breaks = seq(
+                50,
+                100,
+                10
+            ),
+            expand = expansion(
+                mult = c(
+                    0.02,
+                    0.10
+                )
+            )
+        ) +
+
+        theme_classic(
+            base_size = 15
+        ) +
+
+        theme(
+
+            strip.background =
+                element_blank(),
+
+            strip.text =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.x =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.y =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.text =
+                element_text(
+                    size = 12
+                ),
+
+            legend.title =
+                element_blank(),
+
+            legend.text =
+                element_text(
+                    face = "bold",
+                    size = 12
+                ),
+
+            legend.position =
+                "top",
+
+            panel.spacing =
+                unit(
+                    1.2,
+                    "lines"
+                )
+        ) +
+
+        labs(
+
+            title =
+                "Treatment-label agreement of lambda-derived mechanistic clusters",
+
+            subtitle =
+                paste0(
+                    "Model: ",
+                    model_label,
+                    " | Distance: ",
+                    distance_label
+                ),
+
+            x =
+                "Consensus cluster",
+
+            y =
+                "Treatment-label agreement (%)",
+
+            colour =
+                NULL
+        )
+
+
+    # ==========================================================================
+    # 13. SAVE TREATMENT LOLLIPOP PLOT
+    # ==========================================================================
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Treatment_Label_Agreement_Lollipop_Publication.png"
+        ),
+        plot = p_treatment_agreement,
+        device = "png",
+        width = 13,
+        height = 5.8,
+        dpi = 600,
+        bg = "white"
+    )
+
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Treatment_Label_Agreement_Lollipop_Publication.pdf"
+        ),
+        plot = p_treatment_agreement,
+        device = "pdf",
+        width = 13,
+        height = 5.8,
+        bg = "white"
+    )
+
+
+    # ==========================================================================
+    # 14. RESPONSE COMPOSITION DATA
+    # ==========================================================================
+
+    response_composition_df <- model_df %>%
+
+        select(
+            K,
+            Cluster,
+            RD_Percent,
+            pCR_Percent
+        ) %>%
+
+        pivot_longer(
+
+            cols = c(
+                RD_Percent,
+                pCR_Percent
+            ),
+
+            names_to =
+                "Response",
+
+            values_to =
+                "Percent"
+        ) %>%
+
+        mutate(
+
+            Response =
+                recode(
+                    Response,
+
+                    RD_Percent =
+                        "RD",
+
+                    pCR_Percent =
+                        "pCR"
+                ),
+
+            Response =
+                factor(
+                    Response,
+                    levels = c(
+                        "RD",
+                        "pCR"
+                    )
+                )
+        )
+
+
+    # ==========================================================================
+    # 15. RESPONSE 100% STACKED BAR PLOT
+    # ==========================================================================
+
+    p_response_composition <- ggplot(
+
+        response_composition_df,
+
+        aes(
+            x = Cluster,
+            y = Percent,
+            fill = Response
+        )
+    ) +
+
+        geom_col(
+            width = 0.72
+        ) +
+
+        geom_hline(
+            yintercept = 50,
+            linetype = "dashed",
+            linewidth = 0.8,
+            colour = "black"
+        ) +
+
+        geom_text(
+
+            aes(
+                label = ifelse(
+                    Percent >= 10,
+                    paste0(
+                        round(
+                            Percent,
+                            1
+                        ),
+                        "%"
+                    ),
+                    ""
+                )
+            ),
+
+            position =
+                position_stack(
+                    vjust = 0.5
+                ),
+
+            size = 3.8,
+
+            fontface = "bold",
+
+            colour = "white"
+        ) +
+
+        facet_wrap(
+            ~ K,
+            nrow = 1,
+            scales = "free_x"
+        ) +
+
+        scale_fill_manual(
+            values = response_colors
+        ) +
+
+        scale_y_continuous(
+            limits = c(
+                0,
+                100
+            ),
+            breaks = seq(
+                0,
+                100,
+                20
+            ),
+            expand = expansion(
+                mult = c(
+                    0,
+                    0.02
+                )
+            )
+        ) +
+
+        theme_classic(
+            base_size = 15
+        ) +
+
+        theme(
+
+            strip.background =
+                element_blank(),
+
+            strip.text =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.x =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.y =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.text =
+                element_text(
+                    size = 12
+                ),
+
+            legend.title =
+                element_blank(),
+
+            legend.text =
+                element_text(
+                    face = "bold",
+                    size = 12
+                ),
+
+            legend.position =
+                "top",
+
+            panel.spacing =
+                unit(
+                    1.2,
+                    "lines"
+                )
+        ) +
+
+        labs(
+
+            title =
+                "Response-label agreement of lambda-derived mechanistic clusters",
+
+            subtitle =
+                paste0(
+                    "Model: ",
+                    model_label,
+                    " | Distance: ",
+                    distance_label,
+                    "\nPathological response composition within each consensus cluster"
+                ),
+
+            x =
+                "Consensus cluster",
+
+            y =
+                "Patients (%)",
+
+            fill =
+                NULL
+        )
+
+
+    # ==========================================================================
+    # 16. SAVE RESPONSE STACKED BAR PLOT
+    # ==========================================================================
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Response_Label_Agreement_Stacked_Bar_Publication.png"
+        ),
+        plot = p_response_composition,
+        device = "png",
+        width = 13,
+        height = 5.8,
+        dpi = 600,
+        bg = "white"
+    )
+
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Response_Label_Agreement_Stacked_Bar_Publication.pdf"
+        ),
+        plot = p_response_composition,
+        device = "pdf",
+        width = 13,
+        height = 5.8,
+        bg = "white"
+    )
+
+
+    # ==========================================================================
+    # 17. PUBLICATION-STYLE RESPONSE CLEVELAND / LOLLIPOP AGREEMENT PLOT
+    # ==========================================================================
+
+    p_response_agreement <- ggplot(
+
+        model_df,
+
+        aes(
+            x = Cluster,
+            y = Response_Correct_Percent,
+            colour = Predicted_Response
+        )
+    ) +
+
+        geom_segment(
+
+            aes(
+                x = Cluster,
+                xend = Cluster,
+                y = 50,
+                yend = Response_Correct_Percent
+            ),
+
+            linewidth = 1.15,
+
+            alpha = 0.85
+        ) +
+
+        geom_point(
+            size = 5.5
+        ) +
+
+        geom_text(
+
+            aes(
+                label = sprintf(
+                    "%.1f%%",
+                    Response_Correct_Percent
+                )
+            ),
+
+            vjust = -1.0,
+
+            size = 4.2,
+
+            fontface = "bold",
+
+            show.legend = FALSE
+        ) +
+
+        geom_hline(
+            yintercept = 50,
+            linetype = "dashed",
+            linewidth = 0.8,
+            colour = "black"
+        ) +
+
+        facet_wrap(
+            ~ K,
+            nrow = 1,
+            scales = "free_x"
+        ) +
+
+        scale_colour_manual(
+            values = response_colors
+        ) +
+
+        scale_y_continuous(
+            limits = c(
+                45,
+                100
+            ),
+            breaks = seq(
+                50,
+                100,
+                10
+            ),
+            expand = expansion(
+                mult = c(
+                    0.02,
+                    0.10
+                )
+            )
+        ) +
+
+        theme_classic(
+            base_size = 15
+        ) +
+
+        theme(
+
+            strip.background =
+                element_blank(),
+
+            strip.text =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.x =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.title.y =
+                element_text(
+                    face = "bold",
+                    size = 14
+                ),
+
+            axis.text =
+                element_text(
+                    size = 12
+                ),
+
+            legend.title =
+                element_blank(),
+
+            legend.text =
+                element_text(
+                    face = "bold",
+                    size = 12
+                ),
+
+            legend.position =
+                "top",
+
+            panel.spacing =
+                unit(
+                    1.2,
+                    "lines"
+                )
+        ) +
+
+        labs(
+
+            title =
+                "Response-label agreement of lambda-derived mechanistic clusters",
+
+            subtitle =
+                paste0(
+                    "Model: ",
+                    model_label,
+                    " | Distance: ",
+                    distance_label
+                ),
+
+            x =
+                "Consensus cluster",
+
+            y =
+                "Response-label agreement (%)",
+
+            colour =
+                NULL
+        )
+
+
+    # ==========================================================================
+    # 18. SAVE RESPONSE LOLLIPOP PLOT
+    # ==========================================================================
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Response_Label_Agreement_Lollipop_Publication.png"
+        ),
+        plot = p_response_agreement,
+        device = "png",
+        width = 13,
+        height = 5.8,
+        dpi = 600,
+        bg = "white"
+    )
+
+
+    ggsave(
+        filename = file.path(
+            model_dir,
+            "K2_to_K5_Response_Label_Agreement_Lollipop_Publication.pdf"
+        ),
+        plot = p_response_agreement,
+        device = "pdf",
+        width = 13,
+        height = 5.8,
+        bg = "white"
+    )
+
+
+    # ==========================================================================
+    # 19. SAVE THE MODEL-SPECIFIC AGREEMENT DATA USED FOR PLOTTING
+    # ==========================================================================
+
+    write.csv(
+        model_df,
+        file = file.path(
+            model_dir,
+            "K2_to_K5_Per_Cluster_Clinical_Label_Agreement_Data.csv"
+        ),
+        row.names = FALSE
+    )
+
+
+    # ==========================================================================
+    # 20. VERIFY EXPECTED OUTPUTS
+    # ==========================================================================
+
+    expected_outputs <- c(
+
+        "K2_to_K5_Treatment_Label_Agreement_Stacked_Bar_Publication.png",
+        "K2_to_K5_Treatment_Label_Agreement_Lollipop_Publication.png",
+        "K2_to_K5_Response_Label_Agreement_Stacked_Bar_Publication.png",
+        "K2_to_K5_Response_Label_Agreement_Lollipop_Publication.png"
+    )
+
+
+    output_exists <- file.exists(
+        file.path(
+            model_dir,
+            expected_outputs
+        )
+    )
+
+
+    cat(
+        "\nOutput verification for ",
+        method_id,
+        " / ",
+        distance_label,
+        ": ",
+        sum(output_exists),
+        " of ",
+        length(expected_outputs),
+        " required PNG figures created.\n",
+        sep = ""
+    )
+
+
+    if (!all(output_exists)) {
+
+        warning(
+            paste0(
+                "Missing required figure(s) for ",
+                method_id,
+                " / ",
+                distance_label,
+                ": ",
+                paste(
+                    expected_outputs[
+                        !output_exists
+                    ],
+                    collapse = ", "
+                )
+            )
+        )
+    }
+}
+
+
+# ==============================================================================
+# 21. FINAL SUMMARY
+# ==============================================================================
+
+cat(
+    "\n\n============================================================\n",
+    "ALL MODEL / DISTANCE FIGURES COMPLETE\n",
+    "============================================================\n",
+    "Output root:\n",
+    figure_root,
+    "\n\nEach model / distance directory contains:\n",
+    "  1. Treatment stacked bar PNG + PDF\n",
+    "  2. Treatment lollipop PNG + PDF\n",
+    "  3. Response stacked bar PNG + PDF\n",
+    "  4. Response lollipop PNG + PDF\n",
+    "  5. Model-specific CSV used for plotting\n",
+    "============================================================\n",
+    sep = ""
+)
+```

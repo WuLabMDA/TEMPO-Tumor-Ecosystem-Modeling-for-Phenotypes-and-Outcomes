@@ -1,0 +1,2436 @@
+---
+title: "Complete_Concensus_Analysis_in_R"
+output: html_notebook
+---
+
+```{r}
+# All computation takes place on the local C: drive.
+local_clustering_root <- paste0(
+  "C:/AMIGO_LOCAL/AMIGO2_R2019c/IMC_BC_Analysis/",
+  "Concensus_Clustering_Analysis"
+)
+if (!dir.exists(local_clustering_root)) {
+  stop("Local clustering directory does not exist: ", local_clustering_root)
+}
+setwd(local_clustering_root)
+
+rm(list = setdiff(ls(), "local_clustering_root"))
+gc()
+
+```
+
+```{r}
+
+# ============================================================
+# 1. PACKAGES AND SETTINGS
+# ============================================================
+
+# Install once if needed:
+# install.packages(c(
+#   "readxl", "openxlsx", "dplyr", "tidyr", "ggplot2",
+#   "tibble", "cluster", "mclust", "pheatmap", "brglm2"
+# ))
+# install.packages("BiocManager")
+# BiocManager::install("ConsensusClusterPlus")
+
+pkgs <- c(
+  "readxl", "openxlsx", "dplyr", "tidyr",
+  "ggplot2", "tibble", "ConsensusClusterPlus",
+  "cluster", "mclust", "pheatmap", "brglm2"
+)
+
+missing <- pkgs[
+  !vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing)) {
+  stop(
+    "Install required packages first: ",
+    paste(missing, collapse = ", ")
+  )
+}
+
+suppressPackageStartupMessages(
+  invisible(lapply(pkgs, library, character.only = TRUE))
+)
+
+# Local-only input and working directories. V: is an OUTPUT backup only.
+root <- local_clustering_root
+remote_root <- paste0(
+  "V:/dkmarri/Mathematical_Model/AMIGO2_R2019c/AMIGO2_R2019c/",
+  "IMC_BC_Analysis/Concensus_Clustering_Analysis"
+)
+model_root <- "C:/AMIGO_LOCAL/AMIGO2_R2019c/IMC_BC_Analysis"
+model_patient_dirs <- c(
+  Chemotherapy = file.path(
+    model_root, "Chemotherapy", "Identifiability_Analysis_for_T0_T1",
+    "Patients_Model_Analysis"
+  ),
+  Chemoimmunotherapy = file.path(
+    model_root, "Chemotherapy_Immunotherapy", "Identifiable_Analysis",
+    "Patients_Model_Analysis"
+  )
+)
+MIRROR_RESULTS_TO_V <- TRUE
+EXPECTED_PATIENT_COUNT <- 147L  # 72 chemotherapy + 75 chemoimmunotherapy; warning only
+# If true, missing/duplicate clinical records or treatment disagreements abort.
+STRICT_CLINICAL_MATCHING <- TRUE
+
+input_file <- file.path(
+  root,
+  "Combined_Lambda_Treatment_Response.xlsx"
+)
+
+out <- file.path(
+  root,
+  "R_Consensus_Clustering_Output",
+  "Combined_Lambda_Only_Diagnostics"
+)
+
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+
+# Evaluate every method at every candidate K.
+K_values <- 2:7
+max_K <- max(K_values)
+
+# Independent consensus runs. The first seed supplies the clinical partition
+# for each method and K. All seeds contribute to stability comparisons.
+seeds <- c(46L, 47L, 48L)
+
+# Resampling iterations per run:
+reps <- 1000
+
+# Preliminary Gaussian-reference simulations.
+# Computationally expensive; set to 0 to skip.
+# Increase to >=100 for more precise reference calibration.
+null_B <- 100
+
+lambda_cols <- paste0(
+  "lambda_",
+  c("cc", "treg", "teff", "m", "ec", "f")
+)
+
+methods <- tribble(
+  ~Method_ID, ~Model, ~Alg, ~Metric, ~Linkage,
+
+  "HC_WardD2_Euclidean",
+  "Hierarchical Ward.D2",
+  "hc", "euclidean", "ward.D2",
+
+  "HC_Average_Pearson",
+  "Hierarchical average",
+  "hc", "pearson", "average",
+
+  "HC_Average_Spearman",
+  "Hierarchical average",
+  "hc", "spearman", "average",
+
+  "PAM_Manhattan",
+  "PAM",
+  "pam", "manhattan", NA_character_,
+
+  "PAM_Euclidean",
+  "PAM",
+  "pam", "euclidean", NA_character_,
+
+  "KMeans_Euclidean",
+  "K-means",
+  "km", "euclidean", NA_character_
+)
+
+response_colors <- c(
+  RD = "#D73027",
+  pCR = "#1A9850"
+)
+
+treatment_colors <- c(
+    Chemotherapy = "#0000FF",
+    Chemoimmunotherapy = "#FF00B6"
+)
+
+theme_set(
+  theme_classic(base_size = 12) +
+    theme(legend.position = "top")
+)
+```
+
+```{r}
+
+
+# ============================================================
+# 2. HELPER FUNCTIONS
+# ============================================================
+
+# ----- Save PNG and PDF figures -----
+
+save_plot <- function(
+    p, name, folder = out,
+    w = 10, h = 6
+) {
+  for (ext in c("png", "pdf")) {
+    ggsave(
+      filename = file.path(
+        folder,
+        paste0(name, ".", ext)
+      ),
+      plot = p,
+      width = w,
+      height = h,
+      dpi = 400,
+      bg = "white",
+      limitsize = FALSE
+    )
+  }
+}
+
+
+# ----- Save CSV tables -----
+
+write_table <- function(x, name, folder = out) {
+  write.csv(
+    x,
+    file.path(folder, paste0(name, ".csv")),
+    row.names = FALSE,
+    na = ""
+  )
+}
+
+
+# ----- pCR proportions with Wilson 95% confidence intervals -----
+# Intervals condition on the fitted cluster assignments.
+
+rate_ci <- function(d, groups) {
+
+  d %>%
+    group_by(across(all_of(groups))) %>%
+    summarise(
+      N = n(),
+      pCR_N = sum(Response == "pCR"),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      RD_N = N - pCR_N,
+      pCR = pCR_N / N,
+
+      z = qnorm(0.975),
+      den = 1 + z^2 / N,
+
+      mid = (pCR + z^2 / (2 * N)) / den,
+
+      half = z * sqrt(
+        pCR * (1 - pCR) / N +
+          z^2 / (4 * N^2)
+      ) / den,
+
+      Lower = pmax(0, mid - half),
+      Upper = pmin(1, mid + half)
+    ) %>%
+    select(-z, -den, -mid, -half)
+}
+
+
+# ----- Patient distance matched to each method -----
+
+patient_dist <- function(x, metric) {
+
+  if (!metric %in% c("pearson", "spearman")) {
+    return(dist(x, method = metric))
+  }
+
+  r <- cor(t(x), method = metric)
+
+  if (any(!is.finite(r))) {
+    stop(
+      "Undefined ", metric,
+      " patient correlations; inspect constant profiles."
+    )
+  }
+
+  d <- 1 - r
+  d[d < 0] <- 0
+  diag(d) <- 0
+
+  as.dist(d)
+}
+
+
+# ----- Consensus clustering -----
+
+run_cc <- function(
+    x, m, seed,
+    B = reps,
+    draw = FALSE,
+    folder = out
+) {
+
+  if (m$Metric %in% c("pearson", "spearman")) {
+    patient_dist(x, m$Metric)
+  }
+
+  args <- list(
+    d = t(x),                    # Features × patients
+    maxK = max_K,
+    reps = B,
+    pItem = 0.80,
+    pFeature = 1,
+    clusterAlg = m$Alg,
+    distance = m$Metric,
+    seed = seed,
+    title = folder,
+    plot = if (draw) "png" else NULL,
+    verbose = FALSE
+  )
+
+  if (m$Alg == "hc") {
+    args$innerLinkage <- m$Linkage
+    args$finalLinkage <- m$Linkage
+  }
+
+  set.seed(seed)
+
+  # Suppress graphical output for secondary runs.
+  if (!draw) {
+    quiet_pdf <- tempfile(fileext = ".pdf")
+    pdf(quiet_pdf)
+
+    on.exit({
+      dev.off()
+      unlink(quiet_pdf)
+    }, add = TRUE)
+  }
+
+  ans <- do.call(ConsensusClusterPlus, args)
+
+  # CCP matrices can omit dimnames.
+  # Matrix order follows the input patient order.
+  for (kk in 2:max_K) {
+    if (is.null(rownames(ans[[kk]]$consensusMatrix))) {
+      dimnames(ans[[kk]]$consensusMatrix) <- list(
+        rownames(x),
+        rownames(x)
+      )
+    }
+  }
+
+  ans
+}
+
+
+# ----- Align assignments and matrices by patient ID -----
+
+get_result <- function(cc, k, ids) {
+
+  a <- cc[[k]]$consensusClass
+  cm <- cc[[k]]$consensusMatrix
+
+  if (is.null(names(a)) || is.null(rownames(cm))) {
+    stop("Missing CCP patient IDs.")
+  }
+
+  stopifnot(
+    setequal(names(a), ids),
+    setequal(rownames(cm), ids)
+  )
+
+  list(
+    a = as.integer(a[ids]),
+    cm = cm[ids, ids, drop = FALSE]
+  )
+}
+
+
+# ----- Proportion of ambiguous clustering -----
+
+pac <- function(cm, lo = 0.10, hi = 0.90) {
+  v <- cm[lower.tri(cm)]
+  mean(v > lo & v < hi)
+}
+
+
+# ----- Cluster consensus and item consensus -----
+# Self-comparisons are excluded.
+# Singleton consensus is undefined and reported as NA.
+
+consensus_details <- function(a, cm, ids) {
+
+  item <- lapply(seq_along(a), function(i) {
+
+    own <- which(
+      a == a[i] &
+        seq_along(a) != i
+    )
+
+    other <- setdiff(
+      sort(unique(a)),
+      a[i]
+    )
+
+    own_score <- if (length(own)) {
+      mean(cm[i, own])
+    } else {
+      NA_real_
+    }
+
+    rival <- max(
+      vapply(
+        other,
+        function(g) mean(cm[i, a == g]),
+        numeric(1)
+      )
+    )
+
+    data.frame(
+      Patient = ids[i],
+      Cluster = a[i],
+      Item_Consensus = own_score,
+      Best_Other_Consensus = rival,
+      Margin = own_score - rival
+    )
+
+  }) %>%
+    bind_rows()
+
+  cl <- lapply(sort(unique(a)), function(g) {
+
+    z <- cm[a == g, a == g, drop = FALSE]
+
+    data.frame(
+      Cluster = g,
+      N = nrow(z),
+
+      Cluster_Consensus = if (nrow(z) > 1) {
+        mean(z[lower.tri(z)])
+      } else {
+        NA_real_
+      }
+    )
+
+  }) %>%
+    bind_rows()
+
+  list(
+    item = item,
+    cluster = cl
+  )
+}
+
+
+# ----- Label-invariant partition agreement -----
+
+ari <- function(a, b) {
+  mclust::adjustedRandIndex(a, b)
+}
+
+
+```
+
+```{r}
+
+
+# ============================================================
+# 2B. BUILD FRESH LAMBDA + TREATMENT + RESPONSE MASTER WORKBOOK
+# ============================================================
+# Inputs: two LOCAL arm folders, and Clinical_Patient_Lookup.xlsx beside Rmd.
+# Output: Combined_Lambda_Treatment_Response.xlsx / Master_Data.
+# NO previous combined lambda workbook is used as a data source.
+
+normalize_patient_id <- function(z) {
+  z <- toupper(trimws(as.character(z)))
+  z <- sub("^NT0*([0-9]+)$", "N\\1", z)
+  z <- sub("^N0*([0-9]+)$", "N\\1", z)
+  z <- sub("^N([0-9])$", "N00\\1", z)
+  z <- sub("^N([0-9]{2})$", "N0\\1", z)
+  z[is.na(z) | z == ""] <- NA_character_
+  z
+}
+
+# Discover patient folders at one depth only: no stale/legacy nested matches.
+find_arm_workbooks <- function(base, arm) {
+  if (!dir.exists(base)) stop("Missing local ", arm, " folder: ", base)
+  dirs <- list.dirs(base, full.names = TRUE, recursive = FALSE)
+  if (!length(dirs)) stop("No patient directories in ", base)
+  ids <- sub("^([Nn][0-9]+)_{1,2}Model_plus_(Psuedo|Pseudo)$", "\\1",
+             basename(dirs), ignore.case = TRUE)
+  valid <- grepl("^[Nn][0-9]+_{1,2}Model_plus_(Psuedo|Pseudo)$",
+                 basename(dirs), ignore.case = TRUE)
+  # Some installations use N*** directly instead of Model_plus_Psuedo.
+  direct <- grepl("^[Nn][0-9]+$", basename(dirs), ignore.case = TRUE)
+  ids[direct] <- basename(dirs)[direct]
+  keep <- valid | direct
+  dirs <- dirs[keep]
+  ids <- normalize_patient_id(ids[keep])
+  if (!length(ids)) stop("No N*** patient folders found for ", arm)
+  if (anyDuplicated(ids)) stop("Duplicate patient folders in ", arm,
+                              ": ", paste(unique(ids[duplicated(ids)]), collapse=", "))
+  file.path(dirs, "Integrated_Lambda6_ApproachB_RunnerOnly",
+            paste0(ids, "_IntegratedLambda6_Results.xlsx"))
+}
+
+clinical_file <- file.path(root, "Clinical_Patient_Lookup.xlsx")
+if (!file.exists(clinical_file)) {
+  stop("Place Clinical_Patient_Lookup.xlsx beside this Rmd: ", clinical_file)
+}
+clinical <- as.data.frame(readxl::read_excel(clinical_file, sheet = "Clinical_Lookup"))
+if (!all(c("Patient", "Treatment", "Response") %in% names(clinical))) {
+  stop("Clinical_Lookup must contain Patient, Treatment, Response columns")
+}
+clinical$Patient <- normalize_patient_id(clinical$Patient)
+clinical$Treatment <- trimws(as.character(clinical$Treatment))
+clinical$Response <- trimws(as.character(clinical$Response))
+clinical$Treatment[clinical$Treatment %in% c("C", "Chemo")] <- "Chemotherapy"
+clinical$Treatment[clinical$Treatment %in% c("C&I", "CI")] <- "Chemoimmunotherapy"
+clinical$Response[which(toupper(clinical$Response) == "PCR")] <- "pCR"
+clinical$Response[which(toupper(clinical$Response) == "RD")] <- "RD"
+clinical$Treatment[is.na(clinical$Treatment) | clinical$Treatment == ""] <- NA_character_
+clinical$Response[is.na(clinical$Response) | clinical$Response == ""] <- NA_character_
+if (anyNA(clinical$Patient) || anyDuplicated(clinical$Patient)) {
+  stop("Clinical patient IDs must be present and unique after normalization")
+}
+if (any(!is.na(clinical$Treatment) &
+        !clinical$Treatment %in% c("Chemotherapy", "Chemoimmunotherapy")) ||
+    any(!is.na(clinical$Response) &
+        !clinical$Response %in% c("RD", "pCR"))) {
+  stop("Unexpected clinical Treatment or Response label in Clinical_Lookup")
+}
+
+extract_integrated_lambdas <- function(path, pid) {
+  if (!file.exists(path)) stop("Missing integrated lambda workbook")
+  z <- as.data.frame(readxl::read_excel(
+    path, sheet = "Integrated_Lambda_PE_FIM"))
+  if (!all(c("Parameter", "Integrated_PE_Estimate") %in% names(z))) {
+    stop("Missing Parameter or Integrated_PE_Estimate column")
+  }
+  param_names <- tolower(trimws(as.character(z$Parameter)))
+  if (anyDuplicated(param_names)) stop("Duplicate parameter labels")
+  row_idx <- match(lambda_cols, param_names)
+  if (anyNA(row_idx)) {
+    stop("Missing lambda entries: ", paste(lambda_cols[is.na(row_idx)], collapse=", "))
+  }
+  values <- suppressWarnings(as.numeric(z$Integrated_PE_Estimate[row_idx]))
+  if (length(values) != 6L || any(!is.finite(values))) {
+    stop("Fitted integrated lambda values must be six finite numbers")
+  }
+  # Deliberately do NOT read Implied_Early_Lambda/Implied_Late_Lambda.
+  setNames(as.list(values), lambda_cols)
+}
+
+master_rows <- list()
+import_records <- list()
+add_import_record <- function(pid, arm, path, status, detail) {
+  import_records[[length(import_records) + 1L]] <<- data.frame(
+    Patient = as.character(pid), Arm = as.character(arm),
+    Workbook = as.character(path), Status = as.character(status),
+    Detail = as.character(detail), stringsAsFactors = FALSE
+  )
+}
+
+for (arm in names(model_patient_dirs)) {
+  base <- model_patient_dirs[[arm]]
+  paths <- find_arm_workbooks(base, arm)
+  for (path in paths) {
+    pid <- normalize_patient_id(sub("_IntegratedLambda6_Results\\.xlsx$", "",
+                                   basename(path), ignore.case=TRUE))
+    result <- tryCatch(extract_integrated_lambdas(path, pid),
+                       error = function(e) e)
+    if (inherits(result, "error")) {
+      add_import_record(pid, arm, path, "Skipped", conditionMessage(result))
+      next
+    }
+    master_rows[[length(master_rows) + 1L]] <- data.frame(
+      Patient = pid, as.data.frame(result, check.names = FALSE),
+      Source_Arm = arm, Source_Workbook = path,
+      stringsAsFactors = FALSE, check.names = FALSE
+    )
+    add_import_record(pid, arm, path, "Imported", "Six integrated PE estimates")
+  }
+}
+import_log <- dplyr::bind_rows(import_records)
+write.csv(import_log, file.path(root, "Integrated_Lambda_Import_Log.csv"),
+          row.names = FALSE)
+if (!length(master_rows)) stop("No usable patient lambda workbooks on C:")
+master_raw <- dplyr::bind_rows(master_rows)
+if (anyDuplicated(master_raw$Patient)) {
+  stop("Duplicate patient IDs across treatment folders: ",
+       paste(unique(master_raw$Patient[duplicated(master_raw$Patient)]),
+             collapse=", "))
+}
+clinical_idx <- match(master_raw$Patient, clinical$Patient)
+master_raw$Treatment <- clinical$Treatment[clinical_idx]
+master_raw$Response <- clinical$Response[clinical_idx]
+missing_lookup <- is.na(clinical_idx)
+treatment_mismatch <- !is.na(master_raw$Treatment) &
+  master_raw$Treatment != master_raw$Source_Arm
+if (any(missing_lookup | treatment_mismatch)) {
+  problem_rows <- master_raw[missing_lookup | treatment_mismatch,
+     c("Patient", "Source_Arm", "Treatment", "Source_Workbook"), drop=FALSE]
+  write.csv(problem_rows, file.path(root, "Clinical_Matching_Problems.csv"),
+            row.names = FALSE)
+  if (STRICT_CLINICAL_MATCHING) {
+    stop("Missing clinical patient(s) or treatment folder/lookup mismatch. ",
+         "See Clinical_Matching_Problems.csv (no combined workbook overwritten).")
+  }
+}
+# Patient IDs not currently fitted are tracked, not added with invented lambdas.
+not_fitted <- clinical[!clinical$Patient %in% master_raw$Patient, , drop=FALSE]
+write.csv(not_fitted, file.path(root, "Clinical_Patients_Without_Lambda_Fits.csv"),
+          row.names = FALSE)
+
+master_raw <- master_raw[order(as.numeric(sub("^N", "", master_raw$Patient))), , drop=FALSE]
+master <- master_raw[, c("Patient", lambda_cols, "Treatment", "Response"), drop=FALSE]
+for (nm in lambda_cols) master[[nm]] <- as.numeric(master[[nm]])
+if (nrow(master) != EXPECTED_PATIENT_COUNT) {
+  warning("Expected ", EXPECTED_PATIENT_COUNT, " fitted patients but imported ",
+          nrow(master), ". Review the import log; clustering uses available cases.")
+}
+input_file <- file.path(root, "Combined_Lambda_Treatment_Response.xlsx")
+master_temp <- file.path(root, "Combined_Lambda_Treatment_Response_incomplete.xlsx")
+openxlsx::write.xlsx(list(Master_Data=master), master_temp, overwrite=TRUE)
+if (file.exists(input_file)) {
+  # Do not overwrite the previous combined workbook until a complete new one exists.
+  file.copy(input_file, file.path(root,
+    "Combined_Lambda_Treatment_Response_Previous_Backup.xlsx"), overwrite=TRUE)
+}
+if (!file.rename(master_temp, input_file)) {
+  if (!file.copy(master_temp, input_file, overwrite=TRUE)) {
+    stop("Could not finalize combined master workbook on C:")
+  }
+  unlink(master_temp)
+}
+write.csv(master_raw, file.path(root, "Integrated_Lambda_Source_Audit.csv"),
+          row.names = FALSE)
+message("Built ", input_file, " from ", nrow(master),
+        " patient workbooks. Clustering starts next.")
+
+# ============================================================
+# 3. LOAD, VALIDATE AND STANDARDIZE FITTED LAMBDAS
+# ============================================================
+
+d <- as.data.frame(
+  read_excel(
+    input_file,
+    sheet = "Master_Data"
+  )
+)
+
+required <- c(
+  "Patient",
+  "Treatment",
+  "Response",
+  lambda_cols
+)
+
+stopifnot(all(required %in% names(d)))
+
+d$Patient <- trimws(as.character(d$Patient))
+d$Treatment <- trimws(as.character(d$Treatment))
+d$Response <- trimws(as.character(d$Response))
+
+if (
+  anyNA(d$Patient) ||
+  any(d$Patient == "") ||
+  anyDuplicated(d$Patient)
+) {
+  stop("Patient identifiers must be nonmissing and unique.")
+}
+
+if (!all(vapply(d[lambda_cols], is.numeric, logical(1)))) {
+  stop("Lambda columns must be numeric.")
+}
+
+if (
+  any(
+    !is.na(d$Response) &
+      !d$Response %in% c("RD", "pCR")
+  ) ||
+  any(
+    !is.na(d$Treatment) &
+      !d$Treatment %in% names(treatment_colors)
+  )
+) {
+  stop("Unexpected Response or Treatment labels.")
+}
+
+
+# ----- Exclude nonfinite fitted lambda profiles -----
+# Patients with missing clinical labels remain in clustering.
+
+keep <- apply(
+  as.matrix(d[lambda_cols]),
+  1,
+  function(z) all(is.finite(z))
+)
+
+write_table(
+  d[!keep, ],
+  "Excluded_Nonfinite_Lambdas"
+)
+
+d <- d[keep, ]
+rownames(d) <- NULL
+
+if (nrow(d) * 0.80 <= max_K) {
+  stop("Too few patients for requested resampling/K.")
+}
+
+d$Treatment <- factor(
+  d$Treatment,
+  levels = names(treatment_colors)
+)
+
+d$Response <- factor(
+  d$Response,
+  levels = c("RD", "pCR")
+)
+
+
+# ----- Raw and standardized matrices -----
+
+x_raw <- as.matrix(d[lambda_cols])
+rownames(x_raw) <- d$Patient
+
+if (any(apply(x_raw, 2, sd) == 0)) {
+  stop("A lambda has zero variance; resolve before clustering.")
+}
+
+x <- scale(x_raw)
+
+write_table(
+  data.frame(Patient = d$Patient, x),
+  "Z_Scored_Lambdas"
+)
+
+
+# ----- Euclidean-distance scale audit -----
+# Shares describe contributions to total squared pairwise distance.
+
+scale_audit <- data.frame(
+  Lambda = lambda_cols,
+
+  Raw_SD = apply(x_raw, 2, sd),
+
+  Raw_Distance_Share =
+    apply(x_raw, 2, var) /
+    sum(apply(x_raw, 2, var)),
+
+  Z_SD = apply(x, 2, sd),
+
+  Z_Distance_Share =
+    apply(x, 2, var) /
+    sum(apply(x, 2, var))
+)
+
+write_table(
+  scale_audit,
+  "Lambda_Scale_Audit"
+)
+
+write_table(
+  methods,
+  "Method_Definitions"
+)
+
+print(scale_audit)
+
+
+# ----- PCA of standardized fitted lambdas -----
+
+pca <- prcomp(
+  x,
+  center = FALSE,
+  scale. = FALSE
+)
+
+saveRDS(
+  pca,
+  file.path(out, "PCA.rds")
+)
+```
+
+```{r}
+
+# ============================================================
+# 4. CONSENSUS CLUSTERING AND STABILITY
+# ============================================================
+
+assignments <- list()
+stability <- list()
+item_scores <- list()
+cluster_scores <- list()
+seed_agreement <- list()
+scale_sensitivity <- list()
+null_results <- list()
+all_cc <- list()
+
+for (mi in seq_len(nrow(methods))) {
+
+  m <- methods[mi, ]
+  id <- m$Method_ID
+
+  md <- file.path(out, id)
+  dir.create(md, showWarnings = FALSE)
+
+  message("Processing ", id)
+
+
+  # ----- Independent consensus runs -----
+
+  runs <- lapply(seq_along(seeds), function(s) {
+
+    seed_dir <- file.path(
+      md,
+      paste0("Seed_", seeds[s])
+    )
+
+    dir.create(seed_dir, showWarnings = FALSE)
+
+    run_cc(
+      x = x,
+      m = m,
+      seed = seeds[s],
+      draw = s == 1,
+      folder = seed_dir
+    )
+  })
+
+  all_cc[[id]] <- runs
+
+
+  # ----- Stability statistics for each seed and K -----
+
+  for (s in seq_along(runs)) {
+    for (k in 2:max_K) {
+
+      r <- get_result(
+        runs[[s]],
+        k,
+        d$Patient
+      )
+
+      a <- r$a
+      cm <- r$cm
+
+      key <- paste(
+        id, k, seeds[s],
+        sep = "__"
+      )
+
+      cs <- consensus_details(
+        a, cm, d$Patient
+      )
+
+      tag <- function(z) {
+        mutate(
+          z,
+          Method_ID = id,
+          K = k,
+          Seed = seeds[s],
+          .before = 1
+        )
+      }
+
+      item_scores[[key]] <- tag(cs$item)
+      cluster_scores[[key]] <- tag(cs$cluster)
+
+      same <- outer(a, a, "==")
+      low <- lower.tri(cm)
+
+      sw <- cluster::silhouette(
+        a,
+        patient_dist(x, m$Metric)
+      )[, 3]
+
+      stability[[key]] <- tag(
+        data.frame(
+          PAC = pac(cm),
+
+          PAC_05_95 = pac(
+            cm, 0.05, 0.95
+          ),
+
+          Within = mean(cm[low & same]),
+
+          Between = mean(cm[low & !same]),
+
+          Silhouette = mean(sw),
+
+          Negative_Silhouette = mean(sw < 0),
+
+          Min_Size = min(table(a)),
+
+          Max_Size = max(table(a))
+        )
+      )
+
+
+      # First seed supplies the main clinical/mechanistic partition.
+
+      if (s == 1 && k %in% K_values) {
+
+        assignments[[paste(id, k)]] <- data.frame(
+          Method_ID = id,
+          K = k,
+          Patient = d$Patient,
+          Cluster = a
+        )
+
+        ord <- order(a)
+
+        ann <- data.frame(
+          Cluster = factor(a[ord]),
+          Treatment = d$Treatment[ord],
+          Response = d$Response[ord],
+          row.names = d$Patient[ord]
+        )
+
+        pheatmap(
+          cm[ord, ord],
+
+          cluster_rows = FALSE,
+          cluster_cols = FALSE,
+
+          annotation_col = ann,
+          annotation_row = ann["Cluster"],
+
+          show_rownames = FALSE,
+          show_colnames = FALSE,
+
+          breaks = seq(
+            0, 1,
+            length.out = 101
+          ),
+
+          color = colorRampPalette(
+            c("white", "#2166AC")
+          )(100),
+
+          main = paste(id, "K =", k),
+
+          filename = file.path(
+            md,
+            paste0("K", k, "_Consensus.pdf")
+          )
+        )
+      }
+    }
+  }
+
+
+  # ----- Agreement between independent consensus runs -----
+
+if (length(seeds) > 1L) {
+  pairs <- combn(seq_along(seeds), 2L, simplify = FALSE)
+
+  for (k in K_values) {
+    for (ss in pairs) {
+      a <- get_result(runs[[ss[1]]], k, d$Patient)$a
+      b <- get_result(runs[[ss[2]]], k, d$Patient)$a
+
+      seed_agreement[[length(seed_agreement) + 1L]] <- data.frame(
+        Method_ID = id,
+        K = k,
+        Seed1 = seeds[ss[1]],
+        Seed2 = seeds[ss[2]],
+        ARI = ari(a, b)
+      )
+    }
+  }
+}
+
+
+  # ----- Euclidean scale sensitivity -----
+  # Compare standardized six-lambda clustering with:
+  # 1. Raw fitted lambda values.
+  # 2. Standardized values with each lambda omitted.
+
+  if (m$Metric == "euclidean") {
+
+    variants <- c(
+      list(Raw = x_raw),
+
+      setNames(
+        lapply(
+          seq_along(lambda_cols),
+          function(j) x[, -j, drop = FALSE]
+        ),
+        paste0("Drop_", lambda_cols)
+      )
+    )
+
+    for (nm in names(variants)) {
+
+      alt <- run_cc(
+        variants[[nm]],
+        m,
+        seeds[1]
+      )
+
+      for (k in K_values) {
+
+        scale_sensitivity[[length(scale_sensitivity) + 1]] <-
+          data.frame(
+            Method_ID = id,
+            K = k,
+            Variant = nm,
+
+            ARI_vs_Z = ari(
+              get_result(
+                runs[[1]],
+                k,
+                d$Patient
+              )$a,
+
+              get_result(
+                alt,
+                k,
+                d$Patient
+              )$a
+            )
+          )
+      }
+    }
+  }
+
+
+  # ----- Gaussian-reference check -----
+  # Simulates unimodal lambda profiles with observed covariance.
+  # Uses the same standardization and resampling settings.
+  # This is a reference sensitivity analysis, not M3C.
+
+  if (null_B > 0) {
+
+    ev <- eigen(
+      cov(x_raw),
+      symmetric = TRUE
+    )
+
+    L <- ev$vectors %*%
+      diag(sqrt(pmax(ev$values, 0)))
+
+    for (b in seq_len(null_B)) {
+
+      set.seed(10000 + b)
+
+      xn <- matrix(
+        rnorm(length(x_raw)),
+        nrow(x_raw)
+      ) %*% t(L)
+
+      xn <- scale(xn)
+      dimnames(xn) <- dimnames(x)
+
+      nc <- run_cc(
+        xn,
+        m,
+        10000 + b
+      )
+
+      for (k in K_values) {
+
+        null_results[[length(null_results) + 1]] <-
+          data.frame(
+            Method_ID = id,
+            K = k,
+            Null_Run = b,
+            PAC = pac(
+              nc[[k]]$consensusMatrix
+            )
+          )
+      }
+    }
+  }
+
+
+  # ----- Save completed method -----
+
+  saveRDS(
+    runs,
+    file.path(
+      md,
+      "Consensus_All_Seeds.rds"
+    )
+  )
+}
+
+
+# ----- Combine all methods -----
+
+assignments <- bind_rows(assignments)
+stability <- bind_rows(stability)
+item_scores <- bind_rows(item_scores)
+cluster_scores <- bind_rows(cluster_scores)
+seed_agreement <- bind_rows(seed_agreement)
+scale_sensitivity <- bind_rows(scale_sensitivity)
+null_results <- bind_rows(null_results)
+```
+
+```{r}
+
+# ============================================================
+# 5. CLUSTER SIZES AND CLINICAL COMPOSITION
+# ============================================================
+
+a <- left_join(
+  assignments,
+  d,
+  by = "Patient",
+  relationship = "many-to-one"
+) %>%
+  mutate(
+    Cluster = factor(Cluster)
+  )
+
+clinical <- a %>%
+  filter(
+    !is.na(Response),
+    !is.na(Treatment)
+  )
+
+if (!nrow(clinical)) {
+  stop("No complete clinical records for response adjustment.")
+}
+
+
+# ----- pCR proportions and denominators -----
+
+rates <- rate_ci(
+  filter(a, !is.na(Response)),
+  c("Method_ID", "K", "Cluster")
+)
+
+arm_rates <- rate_ci(
+  clinical,
+  c(
+    "Method_ID",
+    "K",
+    "Cluster",
+    "Treatment"
+  )
+)
+
+sizes <- a %>%
+  group_by(
+    Method_ID,
+    K,
+    Cluster
+  ) %>%
+  summarise(
+    Total_N = n(),
+
+    Response_Known_N = sum(
+      !is.na(Response)
+    ),
+
+    Treatment_Known_N = sum(
+      !is.na(Treatment)
+    ),
+
+    Complete_Clinical_N = sum(
+      !is.na(Response) &
+        !is.na(Treatment)
+    ),
+
+    .groups = "drop"
+  )
+
+
+
+# ============================================================
+# FIXED: CLUSTER CLINICAL COMPOSITION HELPER
+# ============================================================
+
+composition <- function(z, var) {
+
+  z %>%
+    dplyr::filter(!is.na(.data[[var]])) %>%
+
+    dplyr::mutate(
+      Label = as.character(.data[[var]])
+    ) %>%
+
+    dplyr::count(
+      K,
+      Cluster,
+      Label,
+      name = "N"
+    ) %>%
+
+    dplyr::group_by(K, Cluster) %>%
+
+    dplyr::mutate(
+      Total = sum(N),
+      Percent = 100 * N / Total
+    ) %>%
+
+    dplyr::ungroup()
+}
+
+label_tables <- list()
+
+
+# ----- Figures for each method -----
+
+for (id in methods$Method_ID) {
+
+  md <- file.path(out, id)
+
+  z <- filter(a, Method_ID == id)
+  rr <- filter(rates, Method_ID == id)
+  ar <- filter(arm_rates, Method_ID == id)
+
+
+  # Overall pCR proportion with Wilson 95% CI.
+
+  p <- ggplot(
+    rr,
+    aes(Cluster, 100 * pCR)
+  ) +
+    geom_errorbar(
+      aes(
+        ymin = 100 * Lower,
+        ymax = 100 * Upper
+      ),
+      width = 0.15
+    ) +
+    geom_point(size = 2.5) +
+    geom_text(
+      show.legend = FALSE,
+      aes(
+        label = paste0(pCR_N, "/", N)
+      ),
+      vjust = -1,
+      size = 3
+    ) +
+    facet_wrap(
+      ~ K,
+      nrow = 1,
+      scales = "free_x"
+    ) +
+    coord_cartesian(
+      ylim = c(0, 105)
+    ) +
+    labs(
+      title = id,
+      subtitle = paste(
+        "pCR proportion with Wilson 95% CI;",
+        "labels = pCR / known response"
+      ),
+      x = "Consensus cluster",
+      y = "pCR (%)"
+    )
+
+  save_plot(
+    p,
+    "pCR_95CI",
+    md
+  )
+
+
+  # Within-treatment pCR proportions.
+
+  p <- ggplot(
+    ar,
+    aes(
+      Cluster,
+      100 * pCR,
+      color = Treatment
+    )
+  ) +
+    geom_errorbar(
+      aes(
+        ymin = 100 * Lower,
+        ymax = 100 * Upper
+      ),
+      width = 0.15
+    ) +
+    geom_point() +
+    geom_text(
+      show.legend = FALSE,
+      aes(
+        label = paste0(pCR_N, "/", N)
+      ),
+      vjust = -1,
+      size = 3
+    ) +
+    facet_grid(
+      Treatment ~ K,
+      scales = "free_x"
+    ) +
+    scale_color_manual(
+      values = treatment_colors
+    ) +
+    coord_cartesian(
+      ylim = c(0, 105)
+    ) +
+    labs(
+      title = id,
+      x = "Consensus cluster",
+      y = "Within-arm pCR (%)"
+    )
+
+  save_plot(
+    p,
+    "Within_Arm_pCR_95CI",
+    md,
+    w = 12,
+    h = 7
+  )
+
+
+  # Original response/treatment composition and agreement plots.
+
+  for (var in c("Response", "Treatment")) {
+
+    cc <- composition(z, var)
+
+    label_tables[[paste(id, var)]] <- mutate(
+      cc,
+      Method_ID = id,
+      Clinical_Label = var,
+      .before = 1
+    )
+
+    pal <- if (var == "Response") {
+      response_colors
+    } else {
+      treatment_colors
+    }
+
+    majority <- cc %>%
+      group_by(K, Cluster) %>%
+      slice_max(
+        N,
+        n = 1,
+        with_ties = FALSE
+      ) %>%
+      ungroup()
+
+
+    # Stacked composition.
+
+    p <- ggplot(
+      cc,
+      aes(
+        Cluster,
+        Percent,
+        fill = Label
+      )
+    ) +
+      geom_col(width = 0.7) +
+      geom_text(
+      show.legend = FALSE,
+        aes(
+          label = sprintf(
+            "%.1f%%",
+            Percent
+          )
+        ),
+        position = position_stack(
+          vjust = 0.5
+        ),
+        size = 3
+      ) +
+      scale_fill_manual(
+        values = pal
+      ) +
+      facet_wrap(
+        ~ K,
+        nrow = 1,
+        scales = "free_x"
+      ) +
+      labs(
+        title = id,
+        y = "Patients (%)",
+        fill = var
+      )
+
+    save_plot(
+      p,
+      paste0(var, "_Composition"),
+      md
+    )
+
+
+    # Majority-label lollipop.
+    # Descriptive in-sample purity, not predictive accuracy.
+
+    p <- ggplot(
+      majority,
+      aes(
+        Cluster,
+        Percent,
+        color = Label
+      )
+    ) +
+      geom_hline(
+        yintercept = 50,
+        linetype = 2
+      ) +
+      geom_segment(
+        aes(
+          xend = Cluster,
+          y = 50,
+          yend = Percent
+        )
+      ) +
+      geom_point(size = 3) +
+      geom_text(
+      show.legend = FALSE,
+        aes(
+          label = sprintf(
+            "%.1f%%",
+            Percent
+          )
+        ),
+        vjust = -1,
+        size = 3
+      ) +
+      scale_color_manual(
+        values = pal
+      ) +
+      facet_wrap(
+        ~ K,
+        nrow = 1,
+        scales = "free_x"
+      ) +
+      coord_cartesian(
+        ylim = c(45, 107)
+      ) +
+      labs(
+        title = id,
+        subtitle = paste(
+          "In-sample majority-label purity;",
+          "ties use first label"
+        ),
+        y = "Majority-label agreement (%)",
+        color = var
+      )
+
+    save_plot(
+      p,
+      paste0(var, "_Agreement"),
+      md
+    )
+  }
+}
+```
+
+```{r}
+
+
+# ============================================================
+# 6. FITTED LAMBDA PROFILES
+# ============================================================
+
+zz <- data.frame(
+  Patient = d$Patient,
+  x
+) %>%
+  pivot_longer(
+    all_of(lambda_cols),
+    names_to = "Lambda",
+    values_to = "Z"
+  )
+
+raw_long <- a %>%
+  pivot_longer(
+    all_of(lambda_cols),
+    names_to = "Lambda",
+    values_to = "Value"
+  )
+
+profiles <- raw_long %>%
+  left_join(
+    zz,
+    by = c("Patient", "Lambda"),
+    relationship = "many-to-one"
+  )
+
+centroids <- profiles %>%
+  group_by(
+    Method_ID,
+    K,
+    Cluster,
+    Lambda
+  ) %>%
+  summarise(
+    N = n(),
+    Mean = mean(Value),
+    Median = median(Value),
+    Mean_Z = mean(Z),
+    .groups = "drop"
+  )
+
+for (id in methods$Method_ID) {
+
+  md <- file.path(out, id)
+
+  for (k in K_values) {
+
+    pp <- profiles %>%
+      filter(
+        Method_ID == id,
+        K == k
+      )
+
+
+    # ----- Raw fitted lambda distributions -----
+
+    p <- ggplot(
+      pp,
+      aes(
+        Cluster,
+        Value,
+        fill = Cluster
+      )
+    ) +
+      geom_boxplot(
+        outlier.size = 0.5
+      ) +
+      facet_wrap(
+        ~ Lambda,
+        scales = "free_y",
+        ncol = 3
+      ) +
+      guides(fill = "none") +
+      labs(
+        title = paste(id, "K =", k),
+        y = "Raw lambda"
+      )
+
+    save_plot(
+      p,
+      paste0("K", k, "_Lambda_Raw"),
+      md
+    )
+
+
+    # ----- Standardized fitted lambda distributions -----
+
+    p <- ggplot(
+      pp,
+      aes(
+        Cluster,
+        Z,
+        fill = Cluster
+      )
+    ) +
+      geom_boxplot(
+        outlier.size = 0.5
+      ) +
+      facet_wrap(
+        ~ Lambda,
+        ncol = 3
+      ) +
+      guides(fill = "none") +
+      labs(
+        title = paste(id, "K =", k),
+        y = "Lambda z score"
+      )
+
+    save_plot(
+      p,
+      paste0("K", k, "_Lambda_Z"),
+      md
+    )
+
+
+    # ----- Patient lambda heatmap -----
+
+    ids <- filter(
+      assignments,
+      Method_ID == id,
+      K == k
+    )
+
+    ix <- match(
+      d$Patient,
+      ids$Patient
+    )
+
+    ann <- data.frame(
+      Cluster = factor(ids$Cluster[ix]),
+      row.names = d$Patient
+    )
+
+    ord <- order(ann$Cluster)
+
+    pheatmap(
+      t(x[ord, ]),
+
+      cluster_cols = FALSE,
+      cluster_rows = FALSE,
+
+      annotation_col = ann[
+        ord, ,
+        drop = FALSE
+      ],
+
+      show_colnames = FALSE,
+
+      main = paste(
+        id,
+        "K =", k,
+        "standardized lambdas"
+      ),
+
+      filename = file.path(
+        md,
+        paste0(
+          "K", k,
+          "_Lambda_Heatmap.pdf"
+        )
+      )
+    )
+
+
+    # ----- PCA of fitted lambdas -----
+
+    pc <- data.frame(
+      pca$x[, 1:2],
+      Cluster = ann$Cluster
+    )
+
+    p <- ggplot(
+      pc,
+      aes(
+        PC1,
+        PC2,
+        color = Cluster
+      )
+    ) +
+      geom_point(size = 2) +
+      labs(
+        title = paste(id, "K =", k)
+      )
+
+    save_plot(
+      p,
+      paste0("K", k, "_PCA"),
+      md
+    )
+
+
+    # ----- Cluster mean standardized lambda profiles -----
+
+    cp <- centroids %>%
+      filter(
+        Method_ID == id,
+        K == k
+      )
+
+    p <- ggplot(
+      cp,
+      aes(
+        Lambda,
+        Mean_Z,
+        color = Cluster,
+        group = Cluster
+      )
+    ) +
+      geom_hline(
+        yintercept = 0,
+        linetype = 2,
+        color = "grey60"
+      ) +
+      geom_line() +
+      geom_point(size = 2) +
+      labs(
+        title = paste(id, "K =", k),
+        y = "Cluster mean standardized lambda"
+      ) +
+      theme(
+        axis.text.x = element_text(
+          angle = 45,
+          hjust = 1
+        )
+      )
+
+    save_plot(
+      p,
+      paste0(
+        "K", k,
+        "_Lambda_Centroid_Profiles"
+      ),
+      md
+    )
+  }
+}
+```
+
+```{r}
+
+# ============================================================
+# 7. RESPONSE ~ CLUSTER + TREATMENT
+# ============================================================
+
+assoc <- list()
+odds <- list()
+
+for (id in methods$Method_ID) {
+  for (k in K_values) {
+
+    z <- clinical %>%
+      filter(
+        Method_ID == id,
+        K == k
+      ) %>%
+      droplevels() %>%
+      mutate(
+        y = as.integer(Response == "pCR")
+      )
+
+    if (
+      nlevels(z$Treatment) < 2 ||
+      nlevels(z$Cluster) < 2 ||
+      length(unique(z$y)) < 2
+    ) {
+
+      assoc[[paste(id, k)]] <- data.frame(
+        Method_ID = id,
+        K = k,
+        N = nrow(z),
+        LRT_P = NA_real_,
+        ML_Reliable = FALSE,
+        Reason = "Insufficient clinical variation"
+      )
+
+      next
+    }
+
+
+    # ----- Maximum-likelihood models for the global test -----
+
+    warns <- character()
+
+    fit_ml <- function(f) {
+
+      withCallingHandlers(
+        glm(
+          f,
+          data = z,
+          family = binomial()
+        ),
+
+        warning = function(w) {
+          warns <<- c(
+            warns,
+            conditionMessage(w)
+          )
+
+          invokeRestart("muffleWarning")
+        }
+      )
+    }
+
+    f0 <- fit_ml(
+      y ~ Treatment
+    )
+
+    f1 <- fit_ml(
+      y ~ Treatment + Cluster
+    )
+
+    lr <- anova(
+      f0,
+      f1,
+      test = "LRT"
+    )
+
+
+    # ----- Flag sparse cells and estimation problems -----
+
+    sparse <- any(
+      table(
+        z$Cluster,
+        z$Treatment,
+        z$Response
+      ) < 5
+    )
+
+    unreliable <-
+      !f1$converged ||
+      anyNA(coef(f1)) ||
+      length(warns) > 0 ||
+      any(
+        fitted(f1) < 1e-6 |
+          fitted(f1) > 1 - 1e-6
+      )
+
+
+    # ----- Bias-reduced odds-ratio estimates -----
+    # Their likelihoods are not used in the ordinary ML LRT.
+
+    br <- glm(
+      y ~ Treatment + Cluster,
+      data = z,
+      family = binomial(),
+      method = brglm2::brglmFit
+    )
+
+    co <- summary(br)$coefficients
+
+    odds[[paste(id, k)]] <- data.frame(
+      Method_ID = id,
+      K = k,
+      Term = rownames(co),
+
+      OR = exp(co[, 1]),
+
+      Lower = exp(
+        co[, 1] -
+          qnorm(0.975) * co[, 2]
+      ),
+
+      Upper = exp(
+        co[, 1] +
+          qnorm(0.975) * co[, 2]
+      ),
+
+      Wald_P = co[, 4],
+
+      Estimator =
+        "Mean-bias-reduced logistic; Wald 95% CI"
+    )
+
+    assoc[[paste(id, k)]] <- data.frame(
+      Method_ID = id,
+      K = k,
+      N = nrow(z),
+
+      LRT_P = lr$`Pr(>Chi)`[2],
+
+      ML_Reliable = !unreliable,
+
+      Sparse_Cells = sparse,
+
+      Reason = paste(
+        unique(warns),
+        collapse = "; "
+      )
+    )
+  }
+}
+
+
+# ----- Exploratory FDR across methods and K values -----
+
+assoc <- bind_rows(assoc) %>%
+  mutate(
+    LRT_P_For_FDR = ifelse(
+      ML_Reliable,
+      LRT_P,
+      NA_real_
+    ),
+
+    Exploratory_FDR = p.adjust(
+      LRT_P_For_FDR,
+      method = "BH"
+    )
+  )
+
+odds <- bind_rows(odds)
+
+print(assoc)
+
+# Associations remain exploratory.
+# Sparse cells can weaken asymptotic inference even when models converge.
+# FDR does not account for unrecorded previous method/K searches.
+```
+
+```{r}
+
+# ============================================================
+# 8. COMPARATIVE DIAGNOSTIC FIGURES
+# ============================================================
+
+null_summary <- data.frame()
+
+
+# ----- Observed PAC versus Gaussian-reference PAC -----
+
+if (nrow(null_results)) {
+
+  null_summary <- null_results %>%
+    group_by(Method_ID, K) %>%
+    summarise(
+      Null_Median = median(PAC),
+      Null_Lower = quantile(PAC, 0.025),
+      Null_Upper = quantile(PAC, 0.975),
+      B = n(),
+      .groups = "drop"
+    ) %>%
+    left_join(
+      stability %>%
+        filter(
+          Seed == seeds[1],
+          K %in% K_values
+        ) %>%
+        select(
+          Method_ID,
+          K,
+          Observed_PAC = PAC
+        ),
+      by = c("Method_ID", "K")
+    )
+
+  # Lower PAC indicates greater consensus stability.
+  # These Monte Carlo probabilities are preliminary.
+
+  null_summary$MC_P <- vapply(
+    seq_len(nrow(null_summary)),
+
+    function(i) {
+
+      s <- null_summary[i, ]
+
+      v <- filter(
+        null_results,
+        Method_ID == s$Method_ID,
+        K == s$K
+      )$PAC
+
+      (1 + sum(v <= s$Observed_PAC)) /
+        (length(v) + 1)
+    },
+
+    numeric(1)
+  )
+
+  null_summary$MC_FDR <- p.adjust(
+    null_summary$MC_P,
+    method = "BH"
+  )
+
+  p <- ggplot(
+    null_summary,
+    aes(K, Observed_PAC)
+  ) +
+    geom_ribbon(
+      aes(
+        ymin = Null_Lower,
+        ymax = Null_Upper
+      ),
+      fill = "grey80"
+    ) +
+    geom_line(
+      aes(y = Null_Median),
+      linetype = 2
+    ) +
+    geom_line(color = "#2166AC") +
+    geom_point() +
+    facet_wrap(~ Method_ID) +
+    labs(
+      y = "PAC",
+      subtitle = paste(
+        "Blue: observed; dashed/grey:",
+        "unimodal reference median / 95% range"
+      )
+    )
+
+  save_plot(
+    p,
+    "PAC_Null_Reference",
+    w = 12,
+    h = 8
+  )
+}
+
+
+# ----- Combined stability measures -----
+
+ss <- stability %>%
+  pivot_longer(
+    c(
+      PAC,
+      Within,
+      Between,
+      Silhouette
+    ),
+    names_to = "Measure",
+    values_to = "Value"
+  )
+
+p <- ggplot(
+  ss,
+  aes(
+    K,
+    Value,
+    color = Method_ID,
+    group = interaction(
+      Method_ID,
+      Seed
+    )
+  )
+) +
+  geom_line(alpha = 0.6) +
+  geom_point() +
+  facet_wrap(
+    ~ Measure,
+    scales = "free_y"
+  ) +
+  labs(
+    title = "Stability across independent consensus runs"
+  )
+
+save_plot(
+  p,
+  "All_Method_Stability",
+  w = 12,
+  h = 8
+)
+
+
+# ----- Between-run partition reproducibility -----
+
+if (nrow(seed_agreement) > 0L) {
+  p <- ggplot(
+    seed_agreement,
+    aes(x = factor(K), y = ARI, color = Method_ID)
+  ) +
+    geom_point(
+      position = position_jitter(width = 0.07, height = 0, seed = 64)
+    ) +
+    facet_wrap(~ Method_ID) +
+    coord_cartesian(ylim = c(-0.1, 1)) +
+    labs(
+      x = "K",
+      y = "Between-run adjusted Rand index"
+    )
+
+  save_plot(p, "Seed_Reproducibility", w = 12, h = 8)
+}
+
+
+# ----- Cluster consensus -----
+
+p <- ggplot(
+  cluster_scores %>%
+    filter(K %in% K_values),
+
+  aes(
+    factor(Cluster),
+    Cluster_Consensus,
+    color = factor(Seed)
+  )
+) +
+  geom_point() +
+  facet_grid(
+    Method_ID ~ K,
+    scales = "free_x"
+  ) +
+  labs(
+    x = "Run-specific cluster label",
+    y = "Cluster consensus",
+    color = "Seed"
+  )
+
+save_plot(
+  p,
+  "Cluster_Consensus_All_Runs",
+  w = 12,
+  h = 12
+)
+
+
+# ----- Item consensus -----
+
+p <- ggplot(
+  item_scores %>%
+    filter(K %in% K_values),
+
+  aes(
+    factor(K),
+    Item_Consensus,
+    color = factor(Seed)
+  )
+) +
+  geom_boxplot(
+    outlier.size = 0.3
+  ) +
+  facet_wrap(~ Method_ID) +
+  labs(
+    x = "K",
+    y = "Item consensus",
+    color = "Seed"
+  )
+
+save_plot(
+  p,
+  "Item_Consensus_All_Runs",
+  w = 12,
+  h = 8
+)
+
+
+# ----- Raw-scale and leave-one-lambda-out comparisons -----
+
+p <- ggplot(
+  scale_sensitivity,
+  aes(
+    factor(K),
+    ARI_vs_Z,
+    color = Variant,
+    group = Variant
+  )
+) +
+  geom_point() +
+  geom_line() +
+  facet_wrap(~ Method_ID) +
+  labs(
+    x = "K",
+    y = "ARI versus standardized six-lambda clustering"
+  )
+
+save_plot(
+  p,
+  "Euclidean_Scale_And_Leave_One_Out",
+  w = 12,
+  h = 7
+)
+
+# Cluster numbers are arbitrary across methods and runs.
+# ARI compares partitions without requiring matching label numbers.
+
+```
+
+```{r}
+# Clinical agreement with partitions defined using lambda values only.
+# Negative ARI values are retained. Label permutations preserve class counts.
+clinical_label_ari <- function(cluster, label, permutations = 1999L) {
+  known <- !is.na(cluster) & !is.na(label)
+  cluster <- cluster[known]
+  label <- as.character(label[known])
+  n <- length(label)
+  if (length(unique(label)) < 2L || length(unique(cluster)) < 2L) {
+    return(tibble(N = n, ARI = NA_real_, Permutation_P = NA_real_))
+  }
+  observed <- mclust::adjustedRandIndex(cluster, label)
+  reference <- replicate(permutations, {
+    mclust::adjustedRandIndex(cluster, sample(label))
+  })
+  tibble(N = n, ARI = observed,
+         Permutation_P = (1 + sum(reference >= observed)) / (permutations + 1))
+}
+
+set.seed(914L)
+clinical_agreement <- a %>%
+  select(Method_ID, K, Cluster, Treatment, Response) %>%
+  pivot_longer(c(Treatment, Response), names_to = "Clinical_Label",
+               values_to = "Label", values_transform = list(Label = as.character)) %>%
+  group_by(Method_ID, K, Clinical_Label) %>%
+  group_modify(~ clinical_label_ari(.x$Cluster, .x$Label)) %>%
+  ungroup() %>%
+  mutate(FDR = p.adjust(Permutation_P, method = "BH"))
+
+save_plot(
+  ggplot(clinical_agreement, aes(K, ARI, color = Method_ID)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey55") +
+    geom_line() + geom_point() +
+    facet_wrap(~ Clinical_Label) +
+    scale_x_continuous(breaks = K_values) +
+    labs(y = "Adjusted Rand index", color = "Clustering method") +
+    theme_bw(),
+  "Clinical_Label_Agreement_ARI", w = 12, h = 5
+)
+
+# One row per candidate for manual review. Clinical labels are excluded
+# from this summary so model selection can use lambda-only diagnostics.
+candidate_performance <- stability %>%
+  group_by(Method_ID, K) %>%
+  summarise(
+    Median_PAC = median(PAC, na.rm = TRUE),
+    Median_Silhouette = median(Silhouette, na.rm = TRUE),
+    Median_Within = median(Within, na.rm = TRUE),
+    Median_Between = median(Between, na.rm = TRUE),
+    Smallest_Cluster = min(Min_Size),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    seed_agreement %>%
+      group_by(Method_ID, K) %>%
+      summarise(Median_Seed_ARI = median(ARI, na.rm = TRUE),
+                Min_Seed_ARI = min(ARI, na.rm = TRUE), .groups = "drop"),
+    by = c("Method_ID", "K")
+  )
+
+if (nrow(null_summary)) {
+  candidate_performance <- candidate_performance %>%
+    left_join(
+      select(null_summary, Method_ID, K, Observed_PAC,
+             Null_Median, Null_Lower, Null_Upper),
+      by = c("Method_ID", "K")
+    )
+}
+
+save_plot(
+  candidate_performance %>%
+    pivot_longer(c(Median_PAC, Median_Silhouette, Median_Within,
+                   Median_Between, Smallest_Cluster, Median_Seed_ARI),
+                 names_to = "Metric", values_to = "Value") %>%
+    ggplot(aes(K, Value, color = Method_ID)) +
+    geom_line() + geom_point() +
+    facet_wrap(~ Metric, scales = "free_y", ncol = 3,
+               labeller = as_labeller(c(
+                 Median_PAC = "Median PAC",
+                 Median_Silhouette = "Median silhouette",
+                 Median_Within = "Within-cluster consensus",
+                 Median_Between = "Between-cluster consensus",
+                 Smallest_Cluster = "Smallest cluster size",
+                 Median_Seed_ARI = "Median between-seed ARI"
+               ))) +
+    scale_x_continuous(breaks = K_values) +
+    labs(y = NULL, color = "Clustering method") +
+    theme_bw() + theme(legend.position = "bottom"),
+  "Candidate_Performance_All_Methods", w = 14, h = 8
+)
+```
+
+```{r}
+
+# ============================================================
+# 9. SAVE ALL RESULTS
+# ============================================================
+
+tables <- list(
+  Methods = methods,
+  Clinical_Label_ARI = clinical_agreement,
+  Candidate_Performance = candidate_performance,
+
+  Scale_Audit = scale_audit,
+
+  Assignments = assignments,
+
+  Clinical_Composition = bind_rows(label_tables),
+
+  Cluster_Sizes = sizes,
+
+  pCR_Wilson_CI = rates,
+
+  Within_Arm_pCR = arm_rates,
+
+  Stability = stability,
+
+  Cluster_Consensus = cluster_scores,
+
+  Item_Consensus = item_scores,
+
+  Seed_ARI = seed_agreement,
+
+  Scale_Sensitivity = scale_sensitivity,
+
+  Lambda_Centroids = centroids,
+
+  Response_Adjusted = assoc,
+
+  Adjusted_OR = odds,
+
+  Null_Reference = null_summary
+)
+
+
+# ----- Individual CSV tables -----
+
+for (nm in names(tables)) {
+  write_table(
+    tables[[nm]],
+    nm
+  )
+}
+
+
+# ----- Combined Excel workbook -----
+
+excel_tables <- tables[
+  vapply(
+    tables,
+
+    function(z) {
+      nrow(z) < 1048576 &&
+        ncol(z) > 0
+    },
+
+    logical(1)
+  )
+]
+
+openxlsx::write.xlsx(
+  excel_tables,
+
+  file = file.path(
+    out,
+    "All_Method_Diagnostics.xlsx"
+  ),
+
+  overwrite = TRUE
+)
+
+
+# ----- Complete reusable analysis objects -----
+
+saveRDS(
+  list(
+    Data = d,
+
+    Standardized = x,
+
+    Methods = methods,
+
+    Consensus = all_cc,
+
+    Tables = tables,
+
+    Settings = list(
+      K = K_values,
+      maxK = max_K,
+      Seeds = seeds,
+      Reps = reps,
+      Null_B = null_B
+    )
+  ),
+
+  file.path(
+    out,
+    "Complete_Analysis.rds"
+  )
+)
+
+
+# ----- Software versions -----
+
+capture.output(
+  sessionInfo(),
+
+  file = file.path(
+    out,
+    "Session_Info.txt"
+  )
+)
+
+
+# ----- Interpretation notes -----
+
+writeLines(
+  c(
+    "Clustering and mechanistic interpretation use fitted lambda point estimates only.",
+
+    "All response associations are exploratory; no method/K is selected using response.",
+
+    "pCR confidence intervals are Wilson 95%, conditional on the fitted seed-46 partition.",
+
+    "Patients with missing clinical labels remain in clustering; clinical denominators are explicit.",
+
+    "Inspect PAC, consensus heatmaps, silhouette, cluster/item consensus and between-run ARI together.",
+
+    "Singleton cluster/item consensus is NA, not 1.",
+
+    "Cluster labels are arbitrary across methods and runs.",
+    "Clinical ARI measures in-sample agreement. Permutations preserve clinical label counts.",
+    "Clinical ARI for response is unadjusted. Use Response_Adjusted for adjustment by treatment.",
+    "No candidate is selected by this notebook. Use lambda-only diagnostics for selection if clinical agreement will be evaluated on the same cohort.",
+
+    "Low PAC alone does not establish genuine clusters.",
+
+    "The Gaussian-reference simulation is a sensitivity check, not M3C.",
+
+    "The number of null simulations controls Monte Carlo precision.",
+
+    "Standardized lambdas have equal global variance; this does not imply equal biological importance.",
+
+    "Low leave-one-lambda-out ARI indicates feature sensitivity; it does not alone prove a scale artifact.",
+
+    "Adjusted odds ratios use bias reduction; ML likelihood-ratio tests are separately flagged.",
+
+    "Sparse cells can weaken asymptotic inference even when a model converges.",
+
+    "BH adjustment covers this script only; independent validation is still needed.",
+
+    "Lambda fitting uncertainty is not propagated into clustering or clinical confidence intervals."
+  ),
+
+  file.path(
+    out,
+    "Interpretation_Notes.txt"
+  )
+)
+
+message(
+  "Finished. Results saved locally to: ",
+  out
+)
+
+# ============================================================
+# 10. OPTIONAL BEST-EFFORT V: BACKUP (NEVER REQUIRED TO RUN)
+# ============================================================
+# Copy results after local clustering completes; stage each file and validate
+# its size before replacing the remote copy. A network failure only warns.
+if (MIRROR_RESULTS_TO_V) {
+  if (!dir.exists("V:/")) {
+    warning("V: unavailable. All clustering results remain safely on C:")
+  } else {
+    remote_out <- file.path(remote_root, "R_Consensus_Clustering_Output",
+                            "Combined_Lambda_Only_Diagnostics")
+    local_files <- list.files(out, full.names=TRUE, recursive=TRUE,
+                              all.files=FALSE, include.dirs=FALSE)
+    local_files <- c(local_files,
+      input_file,
+      file.path(root, "Integrated_Lambda_Import_Log.csv"),
+      file.path(root, "Integrated_Lambda_Source_Audit.csv"),
+      file.path(root, "Clinical_Patients_Without_Lambda_Fits.csv"))
+    failures <- character(0)
+    for (src in local_files) {
+      if (!file.exists(src)) next
+      src <- normalizePath(src, winslash="/", mustWork=TRUE)
+      local_out <- normalizePath(out, winslash="/", mustWork=TRUE)
+      if (startsWith(src, paste0(local_out, "/"))) {
+        rel <- substring(src, nchar(local_out)+2L)
+        dst <- file.path(remote_out, rel)
+      } else {
+        dst <- file.path(remote_root, basename(src))
+      }
+      tryCatch({
+        dir.create(dirname(dst), recursive=TRUE, showWarnings=FALSE)
+        stage <- paste0(dst, ".incomplete_copy")
+        if (!file.copy(src, stage, overwrite=TRUE)) stop("File copy failed")
+        if (file.info(src)$size != file.info(stage)$size) {
+          stop("Copied file size mismatch")
+        }
+        # Windows may not replace the destination via file.rename.
+        # Only replace AFTER verified staging; source on C: is untouched.
+        if (file.exists(dst)) unlink(dst)
+        if (!file.rename(stage, dst)) stop("Final rename failed")
+      }, error=function(e) {
+        failures <<- c(failures, paste(basename(src), conditionMessage(e)))
+      })
+    }
+    if (length(failures)) {
+      warning(length(failures), " V: backup file(s) failed: ",
+              paste(head(failures, 5L), collapse=" | "),
+              ". The C: analysis is complete.")
+    } else {
+      message("Completed V: backup: ", remote_root)
+    }
+  }
+}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+
+```
