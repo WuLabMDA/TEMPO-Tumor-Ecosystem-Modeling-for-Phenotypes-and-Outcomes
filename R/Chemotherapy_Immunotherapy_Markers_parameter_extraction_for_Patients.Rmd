@@ -1,0 +1,1283 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r}
+
+rm(list = ls())
+graphics.off()
+gc()
+
+
+setwd("V:/dkmarri/Breast_Cancer_IMC_Data/R_Codes")
+```
+
+```{r}
+
+library(imcRtools)
+library(cytomapper)
+library(tidyverse)
+library(EBImage)
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(future)
+library(progress)
+library(Matrix)
+library(RANN)
+library(reticulate)
+library(igraph)
+library(tidyr)
+library(dittoSeq)
+library(scater)
+library(patchwork)
+library(cowplot)
+library(viridis)
+library(parallel) 
+library(spdep)
+library(igraph)
+library(RANN)
+library(data.table)
+library(Matrix)
+library(parallel)
+library(furrr)
+library(scran)
+library(BiocParallel)
+library(scater)  # For PCA, if not already installed
+library(SummarizedExperiment)
+library(harmony)
+library(RColorBrewer)
+library(BiocSingular)
+library(scales)
+library(ggraph)
+library(ComplexHeatmap)
+library(circlize)
+
+
+```
+
+```{r}
+
+#Import chemotherapy dataset
+
+spe_chemo_immuno <- readRDS("saved_data/transformed_spe_chemo_immu_Spatial_Graph.rds")
+spe_chemo_immuno
+
+```
+
+```{r}
+
+# ==============================================================================
+# FILTER PATIENTS WITH BASELINE, ON-TREATMENT AND POST-TREATMENT
+# ==============================================================================
+
+col_data <- colData(spe_chemo_immuno)
+
+unique(col_data$BiopsyPhase)
+
+col_data_df <- as.data.frame(col_data)
+
+
+patients_with_all_phases <- col_data_df %>%
+
+    group_by(PatientID) %>%
+
+    filter(
+        all(
+            c(
+                "On-treatment",
+                "Baseline",
+                "Post-treatment"
+            ) %in% BiopsyPhase
+        )
+    ) %>%
+
+    summarize() %>%
+
+    pull(PatientID)
+
+
+filtered_indices <- which(
+    col_data$PatientID %in%
+        patients_with_all_phases
+)
+
+
+filtered_spe_chemo_immuno <-
+    spe_chemo_immuno[, filtered_indices]
+
+
+print(filtered_spe_chemo_immuno)
+
+sort(
+    unique(
+        filtered_spe_chemo_immuno$PatientID
+    )
+)
+```
+
+```{r}
+
+# ==============================================================================
+# 1. DEFINE ODE STATES, BIOMARKERS AND EXPRESSION ASSAY
+# ==============================================================================
+
+library(dplyr)
+library(tidyr)
+library(Matrix)
+
+
+state_map <- c(
+    "Cancer Cells"       = "CC",
+    "Regulatory T Cells" = "Treg",
+    "Effector T Cells"   = "Teff",
+    "Macrophages"        = "M",
+    "Endothelial Cells"  = "EC",
+    "Fibroblasts"        = "F"
+)
+
+
+biomarkers_of_interest <- c(
+    "CD31", "CD8", "CD163", "CD3", "PD-L1 (SP142)",
+    "OX40", "CD11c", "TOX", "PD-1", "IDO", "ICOS",
+    "PD-L1 (73-10)", "FOXP3", "CD4", "PDGFRB", "PDPN",
+    "Vimentin", "Caveolin-1", "HLA-DR", "SMA", "Helios",
+    "AR", "Ki67", "CD45", "CD68", "Carboplatin", "GZMB"
+)
+
+
+expression_assay <- "transformed_counts"
+
+
+phase_order <- c(
+    "Baseline",
+    "On-treatment",
+    "Post-treatment"
+)
+```
+
+```{r}
+
+# ==============================================================================
+# 2. PATIENT / BIOPSY METADATA
+# ==============================================================================
+
+meta <- as.data.frame(
+    colData(
+        filtered_spe_chemo_immuno
+    )
+) %>%
+
+    transmute(
+        PatientID   = as.character(PatientID),
+        BiopsyPhase = as.character(BiopsyPhase),
+        ParentCell  = as.character(ParentCell)
+    )
+
+
+meta$BiopsyPhase <- factor(
+    meta$BiopsyPhase,
+    levels = phase_order
+)
+```
+
+```{r}
+
+# ==============================================================================
+# 3. SIX CELL-STATE PERCENTAGES — NORMALIZED TO 100%
+# ==============================================================================
+
+state_percentages <- meta %>%
+
+    dplyr::filter(
+        ParentCell %in% names(state_map)
+    ) %>%
+
+    dplyr::count(
+        PatientID,
+        BiopsyPhase,
+        ParentCell,
+        name = "n_cells"
+    ) %>%
+
+    dplyr::group_by(
+        PatientID,
+        BiopsyPhase
+    ) %>%
+
+    dplyr::mutate(
+        Percent = 100 * n_cells / sum(n_cells)
+    ) %>%
+
+    dplyr::ungroup() %>%
+
+    dplyr::mutate(
+        State = unname(
+            state_map[ParentCell]
+        )
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        BiopsyPhase,
+        State,
+        Percent
+    ) %>%
+
+    tidyr::pivot_wider(
+        names_from = State,
+        values_from = Percent,
+        values_fill = 0
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        BiopsyPhase,
+        CC, Treg, Teff, M, EC, F
+    ) %>%
+
+    dplyr::arrange(
+        PatientID,
+        BiopsyPhase
+    )
+
+
+state_percentages <- state_percentages %>%
+
+    dplyr::mutate(
+        Total_Percent =
+            CC +
+            Treg +
+            Teff +
+            M +
+            EC +
+            F
+    )
+
+
+summary(
+    state_percentages$Total_Percent
+)
+
+head(
+    state_percentages,
+    9
+)
+```
+
+```{r}
+
+# ==============================================================================
+# 4. CHECK REQUIRED BIOMARKERS
+# ==============================================================================
+
+missing_markers <- setdiff(
+    biomarkers_of_interest,
+    rownames(filtered_spe_chemo_immuno)
+)
+
+
+if (length(missing_markers) > 0) {
+
+    stop(
+        "Missing biomarkers:\n",
+        paste(
+            missing_markers,
+            collapse = ", "
+        )
+    )
+}
+
+
+cat(
+    "\nAll",
+    length(biomarkers_of_interest),
+    "biomarkers were found.\n"
+)
+```
+
+```{r}
+
+# ==============================================================================
+# 5. KEEP ONLY SIX MODELED CELL TYPES
+# ==============================================================================
+
+model_cell_idx <- which(
+    as.character(
+        filtered_spe_chemo_immuno$ParentCell
+    ) %in%
+        names(state_map)
+)
+
+
+meta_model <- meta[
+    model_cell_idx,
+    ,
+    drop = FALSE
+]
+
+
+marker_mat <- assay(
+    filtered_spe_chemo_immuno,
+    expression_assay
+)[
+    biomarkers_of_interest,
+    model_cell_idx,
+    drop = FALSE
+]
+```
+
+```{r}
+
+# ==============================================================================
+# 6. MEAN BIOMARKER EXPRESSION BY PATIENT AND BIOPSY PHASE
+# ==============================================================================
+
+group_id <- interaction(
+    meta_model$PatientID,
+    meta_model$BiopsyPhase,
+    drop = TRUE,
+    sep = "|||"
+)
+
+
+G <- Matrix::sparseMatrix(
+    i = seq_along(group_id),
+    j = as.integer(group_id),
+    x = 1,
+    dims = c(
+        length(group_id),
+        nlevels(group_id)
+    ),
+    dimnames = list(
+        NULL,
+        levels(group_id)
+    )
+)
+
+
+marker_sum <- marker_mat %*% G
+
+n_cells_group <- Matrix::colSums(G)
+
+
+marker_mean <- sweep(
+    as.matrix(marker_sum),
+    2,
+    n_cells_group,
+    "/"
+)
+
+
+biomarker_means <- data.frame(
+    Group = colnames(marker_mean),
+    t(marker_mean),
+    check.names = FALSE
+) %>%
+
+    tidyr::separate(
+        Group,
+        into = c(
+            "PatientID",
+            "BiopsyPhase"
+        ),
+        sep = "\\|\\|\\|"
+    ) %>%
+
+    dplyr::mutate(
+        BiopsyPhase = factor(
+            BiopsyPhase,
+            levels = phase_order
+        )
+    ) %>%
+
+    dplyr::arrange(
+        PatientID,
+        BiopsyPhase
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 7. COMBINE SIX STATES + BIOMARKER MEANS
+# ==============================================================================
+
+patient_phase_model_data <- state_percentages %>%
+
+    dplyr::left_join(
+        biomarker_means,
+        by = c(
+            "PatientID",
+            "BiopsyPhase"
+        )
+    ) %>%
+
+    dplyr::arrange(
+        PatientID,
+        BiopsyPhase
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 8. CREATE T0-T1 MODEL DATA
+# ==============================================================================
+
+T0_T1_long <- patient_phase_model_data %>%
+
+    dplyr::filter(
+        BiopsyPhase %in%
+            c(
+                "Baseline",
+                "On-treatment"
+            )
+    ) %>%
+
+    dplyr::mutate(
+        ModelTime = dplyr::case_when(
+            BiopsyPhase == "Baseline" ~ 0,
+            BiopsyPhase == "On-treatment" ~ 1
+        )
+    ) %>%
+
+    dplyr::arrange(
+        PatientID,
+        ModelTime
+    ) %>%
+
+    dplyr::relocate(
+        PatientID,
+        ModelTime,
+        BiopsyPhase,
+        CC, Treg, Teff, M, EC, F
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 9. CREATE T0-T2 MODEL DATA
+# ==============================================================================
+
+T0_T2_long <- patient_phase_model_data %>%
+
+    dplyr::filter(
+        BiopsyPhase %in%
+            c(
+                "Baseline",
+                "Post-treatment"
+            )
+    ) %>%
+
+    dplyr::mutate(
+        ModelTime = dplyr::case_when(
+            BiopsyPhase == "Baseline" ~ 0,
+            BiopsyPhase == "Post-treatment" ~ 2
+        )
+    ) %>%
+
+    dplyr::arrange(
+        PatientID,
+        ModelTime
+    ) %>%
+
+    dplyr::relocate(
+        PatientID,
+        ModelTime,
+        BiopsyPhase,
+        CC, Treg, Teff, M, EC, F
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 10. CREATE WIDE STATE TABLE FOR T0-T1
+# ==============================================================================
+
+states_T0_T1 <- state_percentages %>%
+
+    dplyr::filter(
+        BiopsyPhase %in%
+            c(
+                "Baseline",
+                "On-treatment"
+            )
+    ) %>%
+
+    dplyr::mutate(
+        Time = dplyr::recode(
+            as.character(BiopsyPhase),
+            "Baseline" = "T0",
+            "On-treatment" = "T1"
+        )
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        Time,
+        CC, Treg, Teff, M, EC, F
+    ) %>%
+
+    tidyr::pivot_wider(
+        names_from = Time,
+        values_from = c(
+            CC, Treg, Teff, M, EC, F
+        ),
+        names_glue = "{.value}_{Time}"
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        CC_T0, Treg_T0, Teff_T0, M_T0, EC_T0, F_T0,
+        CC_T1, Treg_T1, Teff_T1, M_T1, EC_T1, F_T1
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 11. CREATE WIDE STATE TABLE FOR T0-T2
+# ==============================================================================
+
+states_T0_T2 <- state_percentages %>%
+
+    dplyr::filter(
+        BiopsyPhase %in%
+            c(
+                "Baseline",
+                "Post-treatment"
+            )
+    ) %>%
+
+    dplyr::mutate(
+        Time = dplyr::recode(
+            as.character(BiopsyPhase),
+            "Baseline" = "T0",
+            "Post-treatment" = "T2"
+        )
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        Time,
+        CC, Treg, Teff, M, EC, F
+    ) %>%
+
+    tidyr::pivot_wider(
+        names_from = Time,
+        values_from = c(
+            CC, Treg, Teff, M, EC, F
+        ),
+        names_glue = "{.value}_{Time}"
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        CC_T0, Treg_T0, Teff_T0, M_T0, EC_T0, F_T0,
+        CC_T2, Treg_T2, Teff_T2, M_T2, EC_T2, F_T2
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 12. CREATE WIDE BIOMARKER TABLE
+# ==============================================================================
+
+biomarkers_wide <- biomarker_means %>%
+
+    dplyr::mutate(
+        Time = dplyr::recode(
+            as.character(BiopsyPhase),
+            "Baseline" = "T0",
+            "On-treatment" = "T1",
+            "Post-treatment" = "T2"
+        )
+    ) %>%
+
+    dplyr::select(
+        -BiopsyPhase
+    ) %>%
+
+    tidyr::pivot_wider(
+        names_from = Time,
+        values_from = dplyr::all_of(
+            biomarkers_of_interest
+        ),
+        names_glue = "{.value}_{Time}"
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 13. CREATE COMPLETE T0-T1 PATIENT INPUT TABLE
+# ==============================================================================
+
+biomarkers_T0_T1 <- biomarkers_wide %>%
+
+    dplyr::select(
+        PatientID,
+        dplyr::matches("_T0$|_T1$")
+    )
+
+
+model_input_T0_T1 <- states_T0_T1 %>%
+
+    dplyr::left_join(
+        biomarkers_T0_T1,
+        by = "PatientID"
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 14. CREATE COMPLETE T0-T2 PATIENT INPUT TABLE
+# ==============================================================================
+
+biomarkers_T0_T2 <- biomarkers_wide %>%
+
+    dplyr::select(
+        PatientID,
+        dplyr::matches("_T0$|_T2$")
+    )
+
+
+model_input_T0_T2 <- states_T0_T2 %>%
+
+    dplyr::left_join(
+        biomarkers_T0_T2,
+        by = "PatientID"
+    )
+```
+
+```{r}
+
+# ==============================================================================
+# 15. QUALITY CONTROL
+# ==============================================================================
+
+n_patients <- dplyr::n_distinct(
+    patient_phase_model_data$PatientID
+)
+
+
+cat(
+    "\nNumber of patients:",
+    n_patients,
+    "\n"
+)
+
+
+phase_check <- patient_phase_model_data %>%
+
+    dplyr::count(
+        PatientID,
+        name = "n_phases"
+    )
+
+
+print(
+    table(
+        phase_check$n_phases
+    )
+)
+
+
+state_check <- state_percentages %>%
+
+    dplyr::mutate(
+        Total =
+            CC +
+            Treg +
+            Teff +
+            M +
+            EC +
+            F
+    )
+
+
+cat(
+    "\nRange of state totals:\n"
+)
+
+
+print(
+    range(
+        state_check$Total,
+        na.rm = TRUE
+    )
+)
+
+
+cat(
+    "\nMissing values:\n"
+)
+
+
+cat(
+    "T0-T1:",
+    sum(
+        is.na(
+            model_input_T0_T1
+        )
+    ),
+    "\n"
+)
+
+
+cat(
+    "T0-T2:",
+    sum(
+        is.na(
+            model_input_T0_T2
+        )
+    ),
+    "\n"
+)
+```
+
+```{r}
+
+# ==============================================================================
+# 16. INSPECT FIRST PATIENT
+# ==============================================================================
+
+example_patient <- sort(
+    unique(
+        patient_phase_model_data$PatientID
+    )
+)[1]
+
+
+patient_phase_model_data %>%
+
+    dplyr::filter(
+        PatientID == example_patient
+    ) %>%
+
+    dplyr::select(
+        PatientID,
+        BiopsyPhase,
+        CC, Treg, Teff, M, EC, F
+    ) %>%
+
+    print()
+
+
+model_input_T0_T1 %>%
+
+    dplyr::filter(
+        PatientID == example_patient
+    ) %>%
+
+    print()
+```
+
+```{r}
+
+# ==============================================================================
+# 17. SAVE OUTPUTS
+# ==============================================================================
+
+output_dir <-
+    "ODE_Model_Inputs/Chemotherapy_Immunotherapy"
+
+
+dir.create(
+    output_dir,
+    showWarnings = FALSE,
+    recursive = TRUE
+)
+
+
+write.csv(
+    patient_phase_model_data,
+    file.path(
+        output_dir,
+        "Patient_Phase_States_Biomarkers.csv"
+    ),
+    row.names = FALSE
+)
+
+
+write.csv(
+    T0_T1_long,
+    file.path(
+        output_dir,
+        "T0_T1_Long.csv"
+    ),
+    row.names = FALSE
+)
+
+
+write.csv(
+    T0_T2_long,
+    file.path(
+        output_dir,
+        "T0_T2_Long.csv"
+    ),
+    row.names = FALSE
+)
+
+
+write.csv(
+    model_input_T0_T1,
+    file.path(
+        output_dir,
+        "T0_T1_MATLAB_Model_Input.csv"
+    ),
+    row.names = FALSE
+)
+
+
+write.csv(
+    model_input_T0_T2,
+    file.path(
+        output_dir,
+        "T0_T2_MATLAB_Model_Input.csv"
+    ),
+    row.names = FALSE
+)
+
+
+write.csv(
+    biomarkers_wide,
+    file.path(
+        output_dir,
+        "Patient_Biomarkers_T0_T1_T2.csv"
+    ),
+    row.names = FALSE
+)
+
+
+cat(
+    "\nODE model input tables saved to:\n",
+    normalizePath(output_dir),
+    "\n"
+)
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+# ==============================================================================
+# 18. AUTONOMOUS T0, T1, AND T2 PROTEIN-EXPRESSION HEATMAPS
+# ==============================================================================
+# One independent heatmap per biopsy phase.
+# Rows = biomarkers; columns = ParentCell populations.
+# Values are mean transformed_counts within each ParentCell and are displayed
+# as marker-wise z-scores across cell types for that timepoint.
+# Each plot is clustered/scaled independently and saved as a 600-dpi PNG and
+# a vector PDF.
+# ============================================================================
+
+heatmap_dir <- file.path(
+    output_dir,
+    "Protein_Expression_Heatmaps"
+)
+
+dir.create(
+    heatmap_dir,
+    showWarnings = FALSE,
+    recursive = TRUE
+)
+
+heatmap_timepoints <- tibble::tibble(
+    Time = c("T0", "T1", "T2"),
+    BiopsyPhase = c("Baseline", "On-treatment", "Post-treatment")
+)
+
+# Include all ParentCell populations, not just the six ODE model states.
+heatmap_cell_types <- sort(unique(as.character(filtered_spe_chemo_immuno$ParentCell)))
+heatmap_cell_types <- heatmap_cell_types[!is.na(heatmap_cell_types) & nzchar(heatmap_cell_types)]
+
+# Fixed cell-type colors used in the chemotherapy heatmaps.
+cell_type_colors <- c(
+    "Cancer Cells" = "#0000FF",          # Blue
+    "Effector T Cells" = "#00FFFF",     # Cyan
+    "Endothelial Cells" = "#4B0057",    # Deep plum purple
+    "Fibroblasts" = "#FF0000",          # Red
+    "Macrophages" = "#00FF00",          # Green
+    "Other" = "#e06000",                # Dark orange
+    "Regulatory T Cells" = "#FD3DB5"    # Magenta
+)
+
+# Keep additional observed ParentCell labels visible using gray.
+unmapped_cell_types <- setdiff(heatmap_cell_types, names(cell_type_colors))
+if (length(unmapped_cell_types) > 0) {
+    warning(
+        "No supplied color for these ParentCell values; using gray: ",
+        paste(unmapped_cell_types, collapse = ", ")
+    )
+    cell_type_colors <- c(
+        cell_type_colors,
+        stats::setNames(rep("#808080", length(unmapped_cell_types)), unmapped_cell_types)
+    )
+}
+
+# Convert marker values to row-wise z-scores. Constant rows are set to zero.
+row_z_score <- function(x) {
+    out <- t(apply(x, 1, function(v) {
+        s <- stats::sd(v, na.rm = TRUE)
+        if (!is.finite(s) || s == 0) {
+            return(rep(0, length(v)))
+        }
+        (v - mean(v, na.rm = TRUE)) / s
+    }))
+    rownames(out) <- rownames(x)
+    colnames(out) <- colnames(x)
+    out[!is.finite(out)] <- 0
+    out
+}
+
+for (i in seq_len(nrow(heatmap_timepoints))) {
+    current_time <- heatmap_timepoints$Time[[i]]
+    current_phase <- heatmap_timepoints$BiopsyPhase[[i]]
+
+    phase_idx <- which(
+        as.character(filtered_spe_chemo_immuno$BiopsyPhase) == current_phase &
+            !is.na(filtered_spe_chemo_immuno$ParentCell)
+    )
+
+    if (length(phase_idx) == 0) {
+        warning("No cells found for ", current_time, " (", current_phase, "); skipping heatmap.")
+        next
+    }
+
+    phase_cell_types <- sort(unique(as.character(filtered_spe_chemo_immuno$ParentCell[phase_idx])))
+    phase_cell_types <- phase_cell_types[!is.na(phase_cell_types) & nzchar(phase_cell_types)]
+
+    # Mean expression of each marker within each ParentCell population.
+    phase_expression <- assay(filtered_spe_chemo_immuno, expression_assay)[
+        biomarkers_of_interest,
+        phase_idx,
+        drop = FALSE
+    ]
+    phase_parent_cell <- as.character(filtered_spe_chemo_immuno$ParentCell[phase_idx])
+
+    expression_by_celltype <- vapply(phase_cell_types, function(cell_type) {
+        cell_columns <- which(phase_parent_cell == cell_type)
+        Matrix::rowMeans(phase_expression[, cell_columns, drop = FALSE])
+    }, FUN.VALUE = numeric(length(biomarkers_of_interest)))
+
+    rownames(expression_by_celltype) <- biomarkers_of_interest
+    colnames(expression_by_celltype) <- phase_cell_types
+
+    # Scale and cluster this timepoint independently.
+    expression_z <- row_z_score(expression_by_celltype)
+    expression_z <- pmax(pmin(expression_z, 2.5), -2.5)
+    heatmap_colors <- circlize::colorRamp2(
+        c(-2.5, 0, 2.5),
+        c("#1746D1", "#F7F7F7", "#E31A1C")
+    )
+
+    top_ha <- ComplexHeatmap::HeatmapAnnotation(
+        CellType = factor(phase_cell_types, levels = phase_cell_types),
+        col = list(CellType = cell_type_colors[phase_cell_types]),
+        annotation_name_side = "left",
+        annotation_name_gp = grid::gpar(fontsize = 11, fontface = "bold"),
+        show_legend = FALSE,
+        simple_anno_size = grid::unit(4, "mm")
+    )
+
+    ht <- ComplexHeatmap::Heatmap(
+        expression_z,
+        name = "Expression",
+        col = heatmap_colors,
+        top_annotation = top_ha,
+        column_title = paste0("Chemotherapy + Immunotherapy | ", current_time, " (", current_phase, ")"),
+        column_title_gp = grid::gpar(fontsize = 14, fontface = "bold"),
+        row_title = "Proteins",
+        row_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
+        column_title_side = "top",
+        cluster_rows = nrow(expression_z) > 1,
+        cluster_columns = ncol(expression_z) > 1,
+        show_row_dend = nrow(expression_z) > 1,
+        show_column_dend = ncol(expression_z) > 1,
+        show_row_names = TRUE,
+        row_names_side = "right",
+        row_names_gp = grid::gpar(fontsize = 9, fontface = "bold"),
+        show_column_names = TRUE,
+        column_names_rot = 45,
+        column_names_gp = grid::gpar(fontsize = 10, fontface = "bold"),
+        heatmap_legend_param = list(
+            title = "Expression",
+            at = c(-2, -1, 0, 1, 2)
+        ),
+        use_raster = TRUE,
+        raster_quality = 3
+    )
+
+    file_stub <- paste0("Protein_Expression_Heatmap_", current_time)
+
+    grDevices::png(
+        filename = file.path(heatmap_dir, paste0(file_stub, ".png")),
+        width = 9,
+        height = 10,
+        units = "in",
+        res = 600,
+        type = if (capabilities("cairo")) "cairo" else getOption("bitmapType")
+    )
+    ComplexHeatmap::draw(
+        ht,
+        heatmap_legend_side = "right",
+        annotation_legend_side = "right",
+        padding = grid::unit(c(8, 8, 8, 8), "mm")
+    )
+    grDevices::dev.off()
+
+    grDevices::pdf(
+        file = file.path(heatmap_dir, paste0(file_stub, ".pdf")),
+        width = 9,
+        height = 10,
+        useDingbats = FALSE
+    )
+    ComplexHeatmap::draw(
+        ht,
+        heatmap_legend_side = "right",
+        annotation_legend_side = "right",
+        padding = grid::unit(c(8, 8, 8, 8), "mm")
+    )
+    grDevices::dev.off()
+}
+
+cat(
+    "\nIndependent T0, T1, and T2 protein-expression heatmaps saved to:\n",
+    normalizePath(heatmap_dir),
+    "\n"
+)
+```
+
+```{r}
+```
+
+```{r}
+# ==============================================================================
+# 19. CELL-TYPE DISTRIBUTION DONUT CHARTS — T0, T1, AND T2
+# ==============================================================================
+# Each timepoint is saved as its own donut chart. All cell types are represented
+# by slices; only slices greater than 15% receive a percentage label.
+# The charts use all cells in the filtered SpatialExperiment object.
+# ==============================================================================
+
+save_celltype_distribution_charts <- function(spe_object, dataset_label) {
+    pie_output_dir <- file.path(
+        output_dir,
+        "CellType_Distribution_PieCharts"
+    )
+    dir.create(
+        pie_output_dir,
+        showWarnings = FALSE,
+        recursive = TRUE
+    )
+
+    pie_metadata <- as.data.frame(SummarizedExperiment::colData(spe_object)) %>%
+        dplyr::transmute(
+            BiopsyPhase = as.character(BiopsyPhase),
+            CellType = as.character(ParentCell)
+        ) %>%
+        dplyr::filter(
+            !is.na(BiopsyPhase),
+            !is.na(CellType),
+            nzchar(CellType)
+        )
+
+    celltype_distribution <- pie_metadata %>%
+        dplyr::count(
+            BiopsyPhase,
+            CellType,
+            name = "n_cells"
+        ) %>%
+        dplyr::group_by(BiopsyPhase) %>%
+        dplyr::mutate(
+            Percent = 100 * n_cells / sum(n_cells)
+        ) %>%
+        dplyr::ungroup()
+
+    pie_colors <- cell_type_colors
+    additional_cell_types <- setdiff(
+        unique(celltype_distribution$CellType),
+        names(pie_colors)
+    )
+    if (length(additional_cell_types) > 0) {
+        pie_colors <- c(
+            pie_colors,
+            stats::setNames(rep("#808080", length(additional_cell_types)), additional_cell_types)
+        )
+    }
+
+    timepoints <- tibble::tibble(
+        Time = c("T0", "T1", "T2"),
+        BiopsyPhase = c("Baseline", "On-treatment", "Post-treatment")
+    )
+
+    for (i in seq_len(nrow(timepoints))) {
+        time_code <- timepoints$Time[[i]]
+        phase_label <- timepoints$BiopsyPhase[[i]]
+
+        plot_data <- celltype_distribution %>%
+            dplyr::filter(BiopsyPhase == phase_label) %>%
+            dplyr::arrange(CellType)
+
+        if (nrow(plot_data) == 0) {
+            warning("No cells found for ", time_code, " (", phase_label, "); skipping chart.")
+            next
+        }
+
+        plot_data <- plot_data %>%
+            dplyr::mutate(
+                CellType = factor(CellType, levels = CellType),
+                LabelY = cumsum(Percent) - Percent / 2
+            )
+
+        label_data <- plot_data %>%
+            dplyr::filter(Percent > 15) %>%
+            dplyr::mutate(Label = sprintf("%.1f%%", Percent))
+
+        p <- ggplot2::ggplot(
+            plot_data,
+            ggplot2::aes(
+                x = 2,
+                y = Percent,
+                fill = CellType,
+                group = CellType
+            )
+        ) +
+            ggplot2::geom_col(
+                width = 1,
+                color = "white",
+                linewidth = 0.5,
+                position = ggplot2::position_stack(reverse = TRUE)
+            ) +
+            ggplot2::geom_label(
+                data = label_data,
+                ggplot2::aes(
+                    x = 2,
+                    y = LabelY,
+                    label = Label,
+                    group = CellType
+                ),
+                inherit.aes = FALSE,
+                color = "black",
+                fill = scales::alpha("white", 0.88),
+                fontface = "bold",
+                size = 5,
+                label.size = 0,
+                label.padding = grid::unit(0.10, "lines"),
+                show.legend = FALSE
+            ) +
+            ggplot2::coord_polar(theta = "y") +
+            ggplot2::xlim(0.5, 2.5) +
+            ggplot2::scale_fill_manual(
+                values = pie_colors,
+                breaks = sort(unique(as.character(plot_data$CellType)))
+            ) +
+            ggplot2::labs(
+                title = paste0(dataset_label, " | Cell-type distribution | ", time_code, " (", phase_label, ")"),
+                fill = "Cell type"
+            ) +
+            ggplot2::theme_void(base_size = 14) +
+            ggplot2::theme(
+                plot.title = ggplot2::element_text(
+                    color = "black",
+                    face = "bold",
+                    size = 18,
+                    hjust = 0.5
+                ),
+                legend.title = ggplot2::element_text(
+                    color = "black",
+                    face = "bold",
+                    size = 12
+                ),
+                legend.text = ggplot2::element_text(
+                    color = "black",
+                    size = 11
+                ),
+                legend.position = "right",
+                plot.margin = ggplot2::margin(12, 12, 12, 12)
+            )
+
+        file_stub <- paste0("CellType_Distribution_", time_code)
+        ggplot2::ggsave(
+            filename = file.path(pie_output_dir, paste0(file_stub, ".png")),
+            plot = p,
+            width = 7,
+            height = 7,
+            units = "in",
+            dpi = 600,
+            bg = "white"
+        )
+        ggplot2::ggsave(
+            filename = file.path(pie_output_dir, paste0(file_stub, ".pdf")),
+            plot = p,
+            width = 7,
+            height = 7,
+            units = "in",
+            device = grDevices::pdf,
+            bg = "white",
+            useDingbats = FALSE
+        )
+    }
+
+    cat(
+        "\nCell-type distribution charts saved to:\n",
+        normalizePath(pie_output_dir),
+        "\n"
+    )
+}
+
+
+save_celltype_distribution_charts(
+    spe_object = filtered_spe_chemo_immuno,
+    dataset_label = "Chemotherapy + Immunotherapy"
+)
+```
