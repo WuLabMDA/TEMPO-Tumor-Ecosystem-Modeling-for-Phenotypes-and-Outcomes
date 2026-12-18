@@ -50,15 +50,9 @@ Use sensitivity-guided parameter selection and constrained optimization to test 
 - AMIGO2 MATLAB toolbox
 - R (4.2.0 or later recommended)
 
-## Reproducing the NeoTRIP simulations
+## Citation
 
-Open the `README.txt` in the folder for the relevant treatment arm.
+If you use this repository, please cite:
+### Longitudinal Tumor Ecosystem Modeling Reveals Therapeutic Response Phenotypes and Counterfactual Dynamics in Triple-Negative Breast Cancer
+email:marridan@msu.edu
 
-| Treatment arm | Simulation folder |
-| --- | --- |
-| Chemotherapy alone | [`chemo_treated_simulations/`](./chemo_treated_simulations/) |
-| Chemotherapy plus immunotherapy | [`chemo_immunotherapy_treated_simulations/`](./chemo_immunotherapy_treated_simulations/) |
-
-Each folder’s instructions describe how to run the patient-specific scripts
-(`Run_[PatientID].m`), evaluate goodness of fit, and generate and interpret
-simulation outputs.
