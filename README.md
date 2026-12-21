@@ -36,7 +36,7 @@ We assessed agreement between measured and simulated cell-type proportions durin
 
 Group subjects by their fitted net growth parameters. In NeoTRIP, hierarchical consensus clustering using Pearson correlation distance yielded a selected three-cluster solution (`K = 3`). We examined how cluster membership related to treatment arm and pathological response and assessed each parameter’s contribution by repeating the analysis with that parameter omitted.
 
-### 4. Global sensitivity analysis
+### 4. Global sensitivity 
 
 Use Latin hypercube sampling to explore parameter sets around each subject’s fitted estimates. In NeoTRIP, we evaluated 10,000 parameter sets per patient and used normalized sensitivity coefficients to rank how strongly each parameter influenced simulated cell-population trajectories.
 
