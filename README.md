@@ -21,7 +21,11 @@ We demonstrate TEMPO using longitudinal single-cell imaging mass cytometry (IMC)
 
   
 ##  Conceptual workflow
+![TEMPO framework and NeoTRIP study design](Figure_01.png)
 
+**Figure 1. Overview of the NeoTRIP trial design and TEMPO computational framework.**
+
+[Download high-resolution figure (600 dpi TIFF)](Figure_01_600dpi.tif)
 ### 1. Cell phenotyping and abundance quantification
 
 Identify cell populations from spatial profiling data and quantify their relative abundances at each time point. In NeoTRIP, IMC protein markers defined tumor, immune, and stromal phenotypes. Baseline and post-treatment profiles showed a lower cancer-cell proportion and a higher effector T-cell proportion after treatment in both arms.
