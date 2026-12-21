@@ -54,5 +54,5 @@ Use sensitivity-guided parameter selection and constrained optimization to test 
 
 If you use this repository, please cite:
 ### Longitudinal Tumor Ecosystem Modeling Reveals Therapeutic Response Phenotypes and Counterfactual Dynamics in Triple-Negative Breast Cancer
-email:marridan@msu.edu
+email:DKMarri@mdanderson.org
 
